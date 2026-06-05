@@ -1,0 +1,133 @@
+//! Capture IQ from an Airspy (R2/Mini) to a 6.912 Msps SC16 file using the
+//! pure-Rust `rs-spy` driver. The Airspy is a real-sampling SDR: we convert the
+//! real USB stream to complex IQ on the host (rs-spy `IqConverter`), then
+//! resample the device IQ rate to the ATSC 3.0 system rate so the output drops
+//! straight into the offline `bootstrap` decoder.
+//!
+//! Unlike the bladeRF1, the Airspy R2 covers VHF (24 MHz–1.8 GHz), so it can
+//! reach ch7 (177 MHz) where NextGen TV often lives.
+//!
+//! Usage: airspy-capture <out.sc16> [seconds] [freq_hz] [sensitivity_gain 0-21] [rate_index]
+//! Defaults: 2.0 s, 527 MHz, gain 12, rate index 0 (highest).
+
+use std::env;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::time::{Duration, Instant};
+
+use num_complex::Complex32;
+use rs_spy::{Airspy, IqConverter, RECOMMENDED_BUFFER_SIZE};
+
+use bps::resample::RationalResampler;
+use bps::SYSTEM_RATE;
+
+fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 {
+        a
+    } else {
+        gcd(b, a % b)
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 2 {
+        eprintln!(
+            "usage: {} <out.sc16> [seconds] [freq_hz] [sensitivity_gain 0-21] [rate_index]",
+            args[0]
+        );
+        std::process::exit(2);
+    }
+    let path = &args[1];
+    let seconds: f64 = args.get(2).map_or(2.0, |s| s.parse().unwrap());
+    let freq: u32 = args.get(3).map_or(527_000_000, |s| s.parse().unwrap());
+    let gain: u8 = args.get(4).map_or(12, |s| s.parse().unwrap());
+    let rate_index: u8 = args.get(5).map_or(0, |s| s.parse().unwrap());
+
+    let dev = Airspy::open_first()?;
+    let board = dev.board_id().unwrap_or(0xff);
+    let rates = dev.supported_sample_rates()?;
+    println!("Airspy board id {board}, supported IQ rates: {rates:?}");
+    let r_iq = *rates.get(rate_index as usize).unwrap_or(&rates[0]);
+
+    dev.set_freq(freq)?;
+    dev.set_sample_rate(rate_index)?;
+    dev.set_sensitivity_gain(gain)?;
+    println!(
+        "freq={:.3} MHz  iq_rate={:.3} Msps  sensitivity_gain={}",
+        freq as f64 / 1e6,
+        r_iq as f64 / 1e6,
+        gain
+    );
+    if r_iq < SYSTEM_RATE {
+        eprintln!(
+            "WARNING: device IQ rate {:.2} Msps < ATSC system rate {:.3} Msps; the 6 MHz \
+             channel won't be fully covered (edge aliasing).",
+            r_iq as f64 / 1e6,
+            SYSTEM_RATE as f64 / 1e6
+        );
+    }
+
+    // Resampler from the device IQ rate to 6.912 Msps.
+    let g = gcd(SYSTEM_RATE, r_iq);
+    let (interp, decim) = ((SYSTEM_RATE / g) as usize, (r_iq / g) as usize);
+    println!("resampling {r_iq} -> {SYSTEM_RATE} (interp {interp} / decim {decim})");
+    let mut resampler = RationalResampler::new(interp, decim, 24);
+    let mut iqc = IqConverter::new();
+
+    // Async reader: background thread keeps the USB pipe full (no drops).
+    let reader = dev.into_async_reader(8, RECOMMENDED_BUFFER_SIZE)?;
+    let ctrl = reader.control_handle();
+
+    let mut out = BufWriter::with_capacity(1 << 22, File::create(path)?);
+    let target_out: u64 = (seconds * SYSTEM_RATE as f64) as u64;
+    let mut written: u64 = 0;
+    let start = Instant::now();
+
+    while written < target_out && start.elapsed() < Duration::from_secs_f64(seconds + 3.0) {
+        match reader.recv() {
+            Some(Ok(bytes)) => {
+                // bytes: little-endian u16 real samples (12-bit data in high bits)
+                let mut reals: Vec<f32> = bytes
+                    .chunks_exact(2)
+                    .map(|c| {
+                        let v = u16::from_le_bytes([c[0], c[1]]);
+                        (v as f32 - 32768.0) * (1.0 / 32768.0)
+                    })
+                    .collect();
+                // real -> complex IQ at the device rate (decimates 2:1 internally)
+                let iq: Vec<Complex32> = iqc.process_to_complex(&mut reals);
+                // resample to 6.912 Msps and write SC16 (Q11)
+                let res = resampler.process(&iq);
+                for s in &res {
+                    let i = (s.re * 2048.0).round().clamp(-2047.0, 2047.0) as i16;
+                    let q = (s.im * 2048.0).round().clamp(-2047.0, 2047.0) as i16;
+                    out.write_all(&i.to_le_bytes())?;
+                    out.write_all(&q.to_le_bytes())?;
+                    written += 1;
+                }
+            }
+            Some(Err(e)) => {
+                eprintln!("stream error: {e}");
+                break;
+            }
+            None => break,
+        }
+    }
+    ctrl.stop();
+    out.flush()?;
+
+    let dropped = ctrl.dropped_chunks();
+    println!(
+        "wrote {} samples @6.912M ({:.1} MB) in {:.2}s; dropped USB chunks: {} -> {}",
+        written,
+        written as f64 * 4.0 / 1e6,
+        start.elapsed().as_secs_f64(),
+        dropped,
+        path
+    );
+    if dropped > 0 {
+        eprintln!("NOTE: dropped chunks mean gaps; fine for bootstrap detection, less so for full L1.");
+    }
+    Ok(())
+}

@@ -1,0 +1,47 @@
+[package]
+name = "bps-rx"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "bps"
+path = "src/lib.rs"
+
+# We talk to libbladeRF through bladerf-sys directly rather than the safe
+# `bladerf` crate, because that crate exposes no XB-300 expansion-board control
+# (and hides the raw device pointer), and our antenna path runs through the
+# XB-300 LNA which must be explicitly attached + enabled.
+[dependencies]
+bladerf-sys = "0.1.2"
+industrial-io = "0.6.1"
+num-complex = "0.4"
+rs-spy = "0.4.1"
+rustfft = "6"
+
+[[bin]]
+name = "capture"
+path = "src/bin/capture.rs"
+
+[[bin]]
+name = "bootstrap"
+path = "src/bin/bootstrap.rs"
+
+[[bin]]
+name = "scan"
+path = "src/bin/scan.rs"
+
+[[bin]]
+name = "airspy-capture"
+path = "src/bin/airspy-capture.rs"
+
+[[bin]]
+name = "pluto-capture"
+path = "src/bin/pluto-capture.rs"
+
+[[bin]]
+name = "preamble"
+path = "src/bin/preamble.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
