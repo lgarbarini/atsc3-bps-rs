@@ -1,6 +1,7 @@
 //! Bootstrap presence detection + framing on a 6.912 Msps complex buffer.
 //! Shared by the offline `bootstrap` decoder and the live `scan` tool.
 
+use std::f32::consts::PI;
 use std::sync::Arc;
 
 use num_complex::Complex32;
@@ -8,21 +9,21 @@ use rustfft::{Fft, FftPlanner};
 
 use crate::bootstrap::{Bootstrap, Signaling};
 use crate::resample::RationalResampler;
-use crate::{BOOTSTRAP_FFT, BOOTSTRAP_RATE};
+use crate::{BOOTSTRAP_FFT, BOOTSTRAP_RATE, C_SIZE};
 
 const N: usize = BOOTSTRAP_FFT;
 /// A-part start offsets (@6.144) of the 4 symbols, relative to the symbol-0 peak.
+/// (These also equal the cyclic-prefix offsets of the 4 symbols relative to
+/// symbol-0's CP, since p0 - CP_start = C_SIZE is constant — see `process`.)
 pub const A_OFFSETS: [usize; 4] = [0, 3576, 6648, 9720];
 
 pub struct Detector {
     boot: Bootstrap,
-    cfos: Vec<f32>,
     nb: usize,
     fft: Arc<dyn Fft<f32>>,
     ifft: Arc<dyn Fft<f32>>,
-    /// Per-CFO conj(FFT(reference)) precomputed once.
-    href: Vec<Vec<Complex32>>,
-    /// Σ|ref_time|², for normalized (amplitude-independent) correlation.
+    /// Σ|ref_time|², for normalized (amplitude-independent) correlation
+    /// (used by the `sweep_cfo` diagnostic; the main detector is autocorrelation).
     ref_energy: f32,
 }
 
@@ -48,35 +49,47 @@ pub struct Analysis {
 }
 
 impl Detector {
-    pub fn new(cfos: Vec<f32>) -> Self {
+    /// `_cfos` is retained for API compatibility (callers historically passed a
+    /// CFO search grid); the autocorrelation detector recovers CFO from the
+    /// correlation phase and no longer needs a grid.
+    pub fn new(_cfos: Vec<f32>) -> Self {
         let boot = Bootstrap::new();
         let nb = 8192usize;
         let mut planner = FftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(nb);
         let ifft = planner.plan_fft_inverse(nb);
         let reference = boot.reference_a().to_vec();
-        let mut href = Vec::with_capacity(cfos.len());
-        for &f in &cfos {
-            let mut h = vec![Complex32::new(0.0, 0.0); nb];
-            for (m, &r) in reference.iter().enumerate() {
-                let ph = 2.0 * std::f32::consts::PI * f * m as f32 / BOOTSTRAP_RATE as f32;
-                h[m] = r * Complex32::from_polar(1.0, ph);
-            }
-            fft.process(&mut h);
-            for v in h.iter_mut() {
-                *v = v.conj();
-            }
-            href.push(h);
-        }
         let ref_energy: f32 = reference.iter().map(|c| c.norm_sqr()).sum();
-        Detector { boot, cfos, nb, fft, ifft, href, ref_energy }
+        Detector { boot, nb, fft, ifft, ref_energy }
     }
 
     pub fn bootstrap(&self) -> &Bootstrap {
         &self.boot
     }
 
-    /// Resample `sig` (6.912) to 6.144, correlate over the CFO grid, find peaks.
+    /// Resample `sig` (6.912 → 6.144) and acquire bootstrap frames by **cyclic-
+    /// prefix autocorrelation** (delay-and-correlate), the way real ATSC 3.0
+    /// receivers do it.
+    ///
+    /// Every bootstrap symbol carries a plain 520-sample cyclic prefix `C` that
+    /// is an exact copy of the body tail 2048 samples later (A/321; the TX places
+    /// `bootstrap_time`'s last `C_SIZE` samples before the body). So a delay-2048
+    /// correlation over an `L`-sample window lights up at every symbol's CP. This
+    /// is fundamentally better than a ZC matched filter for *acquisition*:
+    ///   * CFO-blind — the carrier offset cancels in the self-correlation and is
+    ///     recovered from the correlation *phase*, so there is no CFO grid to
+    ///     search (and nothing to fall outside of);
+    ///   * one broad *plateau* per symbol instead of a sharp peak per multipath
+    ///     echo — multipath broadens the plateau rather than spawning hundreds of
+    ///     echo/sidelobe false alarms (the old failure mode);
+    ///   * robust well below 0 dB SNR (the CP integrates ~500 samples).
+    ///
+    /// Symbol 0 is identified by the unique symbol0→symbol1 CP spacing
+    /// (`A_OFFSETS[1]` = 3576; every other spacing is 3072). `p0` (the symbol-0
+    /// A-part start the rest of the pipeline expects) = CP start + `C_SIZE`. The
+    /// fine ZC matched filter / signaling decode then runs per frame in
+    /// `decode_frame`; a constant CP-timing bias cancels there (relative shifts)
+    /// and is absorbed by the preamble GI search, so no fine-timing pass here.
     pub fn process(&self, sig_6912: &[Complex32]) -> Analysis {
         let mut rs = RationalResampler::new(8, 9, 16);
         let mut x = rs.process(sig_6912);
@@ -85,37 +98,41 @@ impl Detector {
             *s -= dc;
         }
 
-        let mut best_corr = vec![0.0f32; x.len()];
-        let mut best_cfo = vec![0.0f32; x.len()];
-        for (ci, _) in self.cfos.iter().enumerate() {
-            let corr = self.xcorr(&x, &self.href[ci]);
-            for i in 0..x.len() {
-                if corr[i] > best_corr[i] {
-                    best_corr[i] = corr[i];
-                    best_cfo[i] = self.cfos[ci];
-                }
-            }
-        }
+        // delay-2048 CP autocorrelation. L < C_SIZE (520) leaves headroom for
+        // channel delay spread / timing so the plateau stays clean under multipath.
+        let d = N;
+        let l = 480usize;
+        let (corr, parg) = autocorr(&x, d, l);
 
-        let mut sorted = best_corr.clone();
+        let mut sorted = corr.clone();
         sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
         let max = sorted.last().copied().unwrap_or(0.0);
         let peak_over_median = max / median.max(1e-9);
 
-        // peak picking — lenient threshold; false peaks are rejected later by
-        // decode validation (BSR==2 etc.), so favour recall here.
-        let thresh = (max * 0.4).max(median * 4.5);
-        let guard = 3072;
-        let mut peaks = Vec::new();
-        let mut i = N;
-        while i + N < best_corr.len() {
-            if best_corr[i] > thresh {
+        // Per-sample coarse CFO from the CP-correlation phase: P[s] ≈ |·|·e^{jωd}
+        // with ω = 2π·f_cfo/rate, so f_cfo = arg(P)·rate/(2π·d). Unambiguous to
+        // ±rate/(2d) ≈ ±1.5 kHz (LibreSDR sits ~+0.5 kHz); decode_frame refines.
+        let mut best_cfo = vec![0.0f32; x.len()];
+        let k = BOOTSTRAP_RATE as f32 / (2.0 * PI * d as f32);
+        for (s, &ph) in parg.iter().enumerate() {
+            best_cfo[s] = ph * k;
+        }
+
+        // Plateau peak-picking: local maxima of the metric above an absolute CP
+        // floor (noise ≈ 1/√L ≈ 0.046; a real CP is far above it even below 0 dB).
+        let thm: f32 = std::env::var("DET_THM").ok().and_then(|s| s.parse().ok()).unwrap_or(0.25);
+        let guard = 1500usize; // < 3072 symbol spacing → adjacent symbols stay distinct
+        let mut plateaus = Vec::new();
+        let mut i = 0usize;
+        let end = corr.len().saturating_sub(d + l);
+        while i < end {
+            if corr[i] > thm {
                 let lo = i.saturating_sub(guard);
-                let hi = (i + guard).min(best_corr.len());
-                let local_max = best_corr[lo..hi].iter().cloned().fold(0.0f32, f32::max);
-                if best_corr[i] >= local_max {
-                    peaks.push(i);
+                let hi = (i + guard).min(corr.len());
+                let lmax = corr[lo..hi].iter().cloned().fold(0.0f32, f32::max);
+                if corr[i] >= lmax {
+                    plateaus.push(i);
                     i += guard;
                     continue;
                 }
@@ -123,7 +140,25 @@ impl Detector {
             i += 1;
         }
 
-        Analysis { x, corr: best_corr, cfo: best_cfo, max, median, peak_over_median, peaks }
+        // Identify symbol-0 CPs: a plateau with a partner ~3576 samples later
+        // (the unique symbol0→symbol1 spacing). p0 = CP start + C_SIZE.
+        let tol = 48i64;
+        let mut peaks = Vec::new();
+        for (idx, &c) in plateaus.iter().enumerate() {
+            let want = c as i64 + A_OFFSETS[1] as i64;
+            let partner = plateaus[idx + 1..]
+                .iter()
+                .take_while(|&&q| (q as i64) <= want + tol)
+                .any(|&q| ((q as i64) - want).abs() <= tol);
+            if partner {
+                let p0 = c + C_SIZE;
+                if p0 + A_OFFSETS[3] + N <= x.len() {
+                    peaks.push(p0);
+                }
+            }
+        }
+
+        Analysis { x, corr, cfo: best_cfo, max, median, peak_over_median, peaks }
     }
 
     /// Derotate a 2048-sample A-part starting at `start` in `x` by `cfo` Hz.
@@ -282,6 +317,38 @@ impl Detector {
         }
         out
     }
+}
+
+/// Sliding delay-and-correlate (Schmidl & Cox style). Returns `(metric, phase)`:
+/// `metric[s] = |P[s]| / E[s]` in [0,1] and `phase[s] = arg(P[s])`, where
+/// `P[s] = Σ_{n<l} conj(x[s+n])·x[s+n+d]` and `E[s] = ½ Σ_{n<l} (|x[s+n]|² +
+/// |x[s+n+d]|²)`. Both running sums are updated incrementally → O(N) total.
+fn autocorr(x: &[Complex32], d: usize, l: usize) -> (Vec<f32>, Vec<f32>) {
+    let n = x.len();
+    let mut metric = vec![0.0f32; n];
+    let mut phase = vec![0.0f32; n];
+    if n < d + l {
+        return (metric, phase);
+    }
+    let last = n - d - l; // last valid window start
+    let mut p = Complex32::new(0.0, 0.0);
+    let mut e = 0.0f32;
+    for nn in 0..l {
+        p += x[nn].conj() * x[nn + d];
+        e += x[nn].norm_sqr() + x[nn + d].norm_sqr();
+    }
+    for s in 0..=last {
+        let energy = 0.5 * e;
+        metric[s] = if energy > 1e-12 { p.norm() / energy } else { 0.0 };
+        phase[s] = p.arg();
+        if s < last {
+            p -= x[s].conj() * x[s + d];
+            p += x[s + l].conj() * x[s + l + d];
+            e -= x[s].norm_sqr() + x[s + d].norm_sqr();
+            e += x[s + l].norm_sqr() + x[s + l + d].norm_sqr();
+        }
+    }
+    (metric, phase)
 }
 
 /// Index of the maximum and its peak/mean ratio.

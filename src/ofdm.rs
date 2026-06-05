@@ -171,11 +171,16 @@ impl PreambleOfdm {
         }
         interpolate_channel(&mut chan, &self.ref_idx);
 
-        // zero-forcing equalize
+        // Matched-filter (MRC) combine, NOT zero-forcing. ZF divides by the
+        // channel (`* conj(h)/|h|²`), which on a deep-fade carrier amplifies the
+        // noise — yet the L1 LLRs use a fixed scale, so a noise-dominated cell is
+        // fed to the LDPC with full confidence and poisons the block. The matched
+        // filter (`* conj(h)`, no division) instead leaves faded carriers with
+        // SMALL magnitude, i.e. low LLR confidence (|h|² soft weight). The LDPC is
+        // min-sum (scale-invariant), so only this per-cell RELATIVE reliability
+        // matters — exactly what coded OFDM in frequency-selective fading needs.
         for i in 0..self.cfg.active {
-            let h = chan[i];
-            let p = h.norm_sqr().max(1e-12);
-            active[i] = active[i] * h.conj() / p;
+            active[i] = active[i] * chan[i].conj();
         }
 
         // extract data carriers, then frequency de-interleave
