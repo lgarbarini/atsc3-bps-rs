@@ -85,6 +85,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut resampler = RationalResampler::new(interp, decim, 24);
     let mut iqc = IqConverter::new();
 
+    // Put the device into RX (receiver) mode before streaming. Without this the
+    // bulk endpoint produces no data, the streaming thread hits its consecutive
+    // error limit and closes the channel, and the capture exits with 0 samples.
+    dev.start_rx()?;
+
     // Async reader: background thread keeps the USB pipe full (no drops).
     let reader = dev.into_async_reader(8, RECOMMENDED_BUFFER_SIZE)?;
     let ctrl = reader.control_handle();
@@ -125,6 +130,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     ctrl.stop();
+    // Drain any buffered chunks so the streaming thread's blocking `tx.send()`
+    // unblocks, observes the stop flag, and exits. Without this the thread stays
+    // parked in send() (the consumer has stopped reading), and dropping `reader`
+    // joins a thread that never finishes — the process hangs after the summary.
+    while reader.recv().is_some() {}
     out.flush()?;
 
     let dropped = ctrl.dropped_chunks();
