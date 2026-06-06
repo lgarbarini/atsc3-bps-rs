@@ -7,19 +7,36 @@
 //! Unlike the bladeRF1, the Airspy R2 covers VHF (24 MHz–1.8 GHz), so it can
 //! reach ch7 (177 MHz) where NextGen TV often lives.
 //!
-//! Usage: airspy-capture <out.sc16> [seconds] [freq_hz] [sensitivity_gain 0-21] [rate_index]
-//! Defaults: 2.0 s, 527 MHz, gain 12, rate index 0 (highest).
-
-use std::env;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::time::{Duration, Instant};
 
+use clap::Parser;
 use num_complex::Complex32;
 use rs_spy::{Airspy, IqConverter, RECOMMENDED_BUFFER_SIZE};
 
 use bps::resample::RationalResampler;
 use bps::SYSTEM_RATE;
+
+/// Capture IQ from an Airspy (R2/Mini) to a 6.912 Msps SC16 file.
+#[derive(Parser)]
+#[command(version, about)]
+struct Args {
+    /// Output SC16 file.
+    out: String,
+    /// Capture duration in seconds.
+    #[arg(default_value_t = 2.0)]
+    seconds: f64,
+    /// RX center frequency in Hz.
+    #[arg(default_value_t = 527_000_000)]
+    freq: u32,
+    /// Sensitivity gain, 0-21.
+    #[arg(default_value_t = 12)]
+    gain: u8,
+    /// Device sample-rate index (0 = highest).
+    #[arg(default_value_t = 0)]
+    rate_index: u8,
+}
 
 fn gcd(a: u32, b: u32) -> u32 {
     if b == 0 {
@@ -30,19 +47,12 @@ fn gcd(a: u32, b: u32) -> u32 {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        eprintln!(
-            "usage: {} <out.sc16> [seconds] [freq_hz] [sensitivity_gain 0-21] [rate_index]",
-            args[0]
-        );
-        std::process::exit(2);
-    }
-    let path = &args[1];
-    let seconds: f64 = args.get(2).map_or(2.0, |s| s.parse().unwrap());
-    let freq: u32 = args.get(3).map_or(527_000_000, |s| s.parse().unwrap());
-    let gain: u8 = args.get(4).map_or(12, |s| s.parse().unwrap());
-    let rate_index: u8 = args.get(5).map_or(0, |s| s.parse().unwrap());
+    let args = Args::parse();
+    let path = &args.out;
+    let seconds = args.seconds;
+    let freq = args.freq;
+    let gain = args.gain;
+    let rate_index = args.rate_index;
 
     let dev = Airspy::open_first()?;
     let board = dev.board_id().unwrap_or(0xff);

@@ -97,6 +97,14 @@ impl<'a> BitReader<'a> {
         }
         v
     }
+    /// Bounds-checked read: `None` if fewer than `n` bits remain (so a
+    /// variable-length parse can fail gracefully instead of panicking).
+    fn try_get(&mut self, n: u32) -> Option<u64> {
+        if self.pos + n as usize > self.bits.len() {
+            return None;
+        }
+        Some(self.get(n))
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -462,6 +470,10 @@ pub struct L1Detail {
     pub num_rf: u8,  // 3
     pub time: TimeInfo,
     pub size_bytes: u16, // L1_Detail_size_bytes (from L1-Basic)
+    /// L1D_bsid — the 16-bit Broadcast Stream ID (station identifier), the last
+    /// field of L1-Detail. `None` when the stream uses a config the common-path
+    /// parser doesn't handle (num_rf>0, or >1 subframe). See [`parse_bsid`].
+    pub bsid: Option<u16>,
 }
 
 impl L1Detail {
@@ -522,8 +534,96 @@ impl L1Detail {
                 ns: r.get(10) as u16,
             },
         };
-        L1Detail { version, num_rf, time, size_bytes }
+        L1Detail { version, num_rf, time, size_bytes, bsid: None }
     }
+}
+
+/// Parse `L1D_bsid` (the 16-bit Broadcast Stream ID, last L1-Detail field) from a
+/// decoded L1-Detail message. BSID sits *after* the variable per-subframe/per-PLP
+/// section, so we must walk those fields (widths/conditionals ported from
+/// gr-atsc3 `framemapper_cc_impl.cc add_l1detail`). Handles the common path —
+/// `num_rf == 0` and a single subframe (`L1B_num_subframes == 0`); returns `None`
+/// for configs outside that (channel bonding / multi-subframe) or on overrun.
+/// `msg` is the descrambled L1-Detail signalling bits (excluding the CRC32).
+fn parse_bsid(msg: &[u8], l1b: &L1Basic) -> Option<u16> {
+    let mut r = BitReader::new(msg);
+    r.try_get(4)?; // L1D_version
+    if r.try_get(3)? != 0 {
+        return None; // num_rf>0: per-RF loop not modeled
+    }
+    match l1b.time_info_flag {
+        0 => {}
+        1 => {
+            r.try_get(32)?;
+            r.try_get(10)?;
+        }
+        2 => {
+            r.try_get(32)?;
+            r.try_get(10)?;
+            r.try_get(10)?;
+        }
+        _ => {
+            r.try_get(32)?;
+            r.try_get(10)?;
+            r.try_get(10)?;
+            r.try_get(10)?;
+        }
+    }
+    if l1b.num_subframes != 0 {
+        return None; // >1 subframe: per-subframe OFDM block layout varies
+    }
+    // single subframe (i == 0): the per-subframe OFDM fields are carried in
+    // L1-Basic (first_sub_*), so none appear here; subframe_multiplex is present
+    // only for num_subframes>0.
+    r.try_get(1)?; // L1D_frequency_interleaver
+    if l1b.first_sub_sbs_first == 1 || l1b.first_sub_sbs_last == 1 {
+        r.try_get(13)?; // L1D_sbs_null_cells
+    }
+    let num_plp = r.try_get(6)?; // count is num_plp+1
+    for _ in 0..=num_plp {
+        r.try_get(6)?; // plp_id
+        r.try_get(1)?; // plp_lls_flag
+        let plp_layer = r.try_get(2)?;
+        r.try_get(24)?; // plp_start
+        r.try_get(24)?; // plp_size
+        r.try_get(2)?; // plp_scrambler_type
+        r.try_get(4)?; // plp_fec_type
+        let plp_mod = r.try_get(4)?;
+        r.try_get(4)?; // plp_cod
+        let ti_mode = r.try_get(2)?;
+        match ti_mode {
+            0 => r.try_get(15).map(|_| ())?, // TI_MODE_OFF: plp_block_start (15)
+            1 => r.try_get(22).map(|_| ())?, // TI_MODE_CONVOLUTIONAL: (22)
+            _ => {}                           // TI_MODE_HYBRID: none here
+        }
+        if plp_layer == 0 {
+            let plp_type = r.try_get(1)?;
+            if plp_type == 1 {
+                r.try_get(14)?; // plp_num_subslices
+                r.try_get(24)?; // plp_subslice_interval
+            }
+            if (ti_mode == 1 || ti_mode == 2) && plp_mod == 0 {
+                r.try_get(1)?; // plp_TI_extended_interleaving (QPSK only)
+            }
+            match ti_mode {
+                1 => {
+                    r.try_get(3)?; // plp_CTI_depth
+                    r.try_get(11)?; // plp_CTI_start_row
+                }
+                2 => {
+                    r.try_get(1)?; // plp_HTI_inter_subframe
+                    r.try_get(4)?; // plp_HTI_num_ti_blocks
+                    r.try_get(12)?; // plp_HTI_num_fec_blocks_max
+                    r.try_get(12)?; // plp_HTI_num_fec_blocks
+                    r.try_get(1)?; // plp_HTI_cell_interleaver
+                }
+                _ => {}
+            }
+        } else {
+            r.try_get(5)?; // plp_ldm_injection_level
+        }
+    }
+    Some(r.try_get(16)? as u16) // L1D_bsid
 }
 
 pub fn encode_l1detail(fec: &Fec, l1: &L1Detail) -> Vec<Complex32> {
@@ -532,12 +632,16 @@ pub fn encode_l1detail(fec: &Fec, l1: &L1Detail) -> Vec<Complex32> {
     fec.encode_message(&msg, &detail_params())
 }
 
-/// Decode L1-Detail cells. `time_flag` and `size_bytes` come from L1-Basic
-/// (which is decoded first); they fix the message length and time layout.
-pub fn decode_l1detail(fec: &Fec, cells: &[Complex32], time_flag: u8, size_bytes: u16) -> Option<L1Detail> {
-    let msg_bits = size_bytes as usize * 8;
+/// Decode L1-Detail cells. The companion `l1b` (decoded first) fixes the message
+/// length, the time-field layout, and the per-subframe/PLP field syntax needed to
+/// locate `bsid`. Fills `time` and (best-effort) `bsid`.
+pub fn decode_l1detail(fec: &Fec, cells: &[Complex32], l1b: &L1Basic) -> Option<L1Detail> {
+    let msg_bits = l1b.l1_detail_size_bytes as usize * 8;
     let msg = fec.decode_message(cells, &detail_params(), msg_bits)?;
-    Some(L1Detail::unpack(&msg[..msg_bits - 32], time_flag, size_bytes))
+    let signalling = &msg[..msg_bits - 32];
+    let mut d = L1Detail::unpack(signalling, l1b.time_info_flag, l1b.l1_detail_size_bytes);
+    d.bsid = parse_bsid(signalling, l1b);
+    Some(d)
 }
 
 // ----------------------------------------------------------------------------
@@ -679,13 +783,19 @@ mod tests {
             num_rf: 0,
             time: TimeInfo::Ns { sec: 1_780_000_000, ms: 123, us: 456, ns: 789 },
             size_bytes: 25,
+            bsid: None,
         };
         let cells = encode_l1detail(&fec, &l1);
-        let dec = decode_l1detail(&fec, &cells, 3, 25).expect("noiseless decode");
-        assert_eq!(dec, l1);
+        // L1Basic context for the time-flag (3 = ns) and size; the simplified
+        // encoder doesn't emit the subframe/PLP/bsid section, so we only validate
+        // the time round-trip here (bsid is validated on real captures).
+        let l1b = L1Basic { time_info_flag: 3, l1_detail_size_bytes: 25, ..Default::default() };
+        let dec = decode_l1detail(&fec, &cells, &l1b).expect("noiseless decode");
+        assert_eq!(dec.time, l1.time);
+        assert_eq!((dec.version, dec.num_rf, dec.size_bytes), (1, 0, 25));
         // with noise
         let noisy = add_awgn(&cells, 0.30, 99);
-        let dec = decode_l1detail(&fec, &noisy, 3, 25).expect("noisy decode");
+        let dec = decode_l1detail(&fec, &noisy, &l1b).expect("noisy decode");
         assert_eq!(dec.time, l1.time);
     }
 

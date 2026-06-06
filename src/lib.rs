@@ -5,11 +5,14 @@
 //! and recover the L1-Detail time information used for broadcast positioning.
 
 pub mod bootstrap;
+pub mod channel;
+pub mod decode;
 pub mod detector;
 pub mod fec;
 pub mod l1;
 pub mod ofdm;
 pub mod device;
+pub mod pluto;
 pub mod resample;
 
 /// Center frequency (Hz) of US UHF TV RF channel `ch` (14..=36 post-repack).

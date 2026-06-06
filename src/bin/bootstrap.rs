@@ -1,73 +1,89 @@
-//! Offline ATSC 3.0 bootstrap detector + signaling decoder.
-//!
-//! Usage:
-//!   bootstrap <in.sc16> [search_seconds]
-//!   bootstrap selftest [snr_db]      -- synthesize+detect a known bootstrap
+//! Offline ATSC 3.0 bootstrap detector + signaling decoder (and diagnostics).
 
-use std::env;
 use std::fs::File;
 use std::io::Read;
 
+use clap::{Parser, Subcommand};
 use num_complex::Complex32;
 
 use bps::bootstrap::Signaling;
 use bps::detector::Detector;
 
+/// ATSC 3.0 bootstrap detector + signaling decoder.
+#[derive(Parser)]
+#[command(version, about)]
+struct Args {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Detect + decode bootstraps from a recorded SC16 file.
+    Decode {
+        /// Input SC16 file.
+        file: String,
+        /// Seconds to search.
+        #[arg(default_value_t = 0.6)]
+        seconds: f64,
+    },
+    /// Synthesize a known bootstrap at a given SNR and detect it (self-test).
+    Selftest {
+        #[arg(default_value_t = 3.0)]
+        snr_db: f64,
+    },
+    /// Sweep CFO over an SC16 file and report peak/median per offset.
+    Cfoscan {
+        file: String,
+        #[arg(default_value_t = 1.0)]
+        seconds: f64,
+    },
+    /// Write a synthetic capture (given SNR + CFO) to an SC16 file.
+    Synthfile {
+        out: String,
+        #[arg(default_value_t = 3.0)]
+        snr_db: f64,
+        #[arg(default_value_t = 0.0)]
+        cfo: f64,
+    },
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        eprintln!("usage: {} <in.sc16> [search_seconds] | selftest [snr_db]", args[0]);
-        std::process::exit(2);
-    }
-    let path = &args[1];
+    let args = Args::parse();
 
-    // CFO sweep diagnostic: `bootstrap cfoscan <file> [secs]`
-    if path == "cfoscan" {
-        let file = &args[2];
-        let secs: f64 = args.get(3).map_or(1.0, |s| s.parse().unwrap());
-        let sig = load_sc16(file, secs)?;
-        let det = Detector::new(vec![0.0]);
-        let cfos: Vec<f32> = (-80..=80).map(|k| k as f32 * 1000.0).collect();
-        println!("CFO sweep over {:.1}s:", secs);
-        let mut best = (0.0f32, 0.0f32, 0.0f32);
-        for (f, max, pm) in det.sweep_cfo(&sig, &cfos) {
-            let bar = "#".repeat((pm.min(60.0)) as usize);
-            println!("  {:+7.0} Hz  pm={:5.1}  {}", f, pm, bar);
-            if pm > best.2 {
-                best = (f, max, pm);
+    let mut sig: Vec<Complex32> = match args.cmd {
+        Cmd::Cfoscan { file, seconds } => {
+            let sig = load_sc16(&file, seconds)?;
+            let det = Detector::new(vec![0.0]);
+            let cfos: Vec<f32> = (-80..=80).map(|k| k as f32 * 1000.0).collect();
+            println!("CFO sweep over {seconds:.1}s:");
+            let mut best = (0.0f32, 0.0f32, 0.0f32);
+            for (f, max, pm) in det.sweep_cfo(&sig, &cfos) {
+                let bar = "#".repeat((pm.min(60.0)) as usize);
+                println!("  {f:+7.0} Hz  pm={pm:5.1}  {bar}");
+                if pm > best.2 {
+                    best = (f, max, pm);
+                }
             }
+            println!("\nbest CFO ≈ {:+.0} Hz (peak/median={:.1})", best.0, best.2);
+            return Ok(());
         }
-        println!("\nbest CFO ≈ {:+.0} Hz (peak/median={:.1})", best.0, best.2);
-        return Ok(());
-    }
-
-    // Write a synthetic capture (known SNR + CFO) to an sc16 file:
-    //   bootstrap synthfile <out.sc16> <snr_db> <cfo_hz>
-    if path == "synthfile" {
-        let out = &args[2];
-        let snr_db: f64 = args.get(3).map_or(3.0, |s| s.parse().unwrap());
-        let cfo: f64 = args.get(4).map_or(0.0, |s| s.parse().unwrap());
-        let sig = synth_capture_cfo(snr_db, cfo);
-        let mut bytes = Vec::with_capacity(sig.len() * 4);
-        for c in &sig {
-            let i = (c.re * 2048.0).round().clamp(-2047.0, 2047.0) as i16;
-            let q = (c.im * 2048.0).round().clamp(-2047.0, 2047.0) as i16;
-            bytes.extend_from_slice(&i.to_le_bytes());
-            bytes.extend_from_slice(&q.to_le_bytes());
+        Cmd::Synthfile { out, snr_db, cfo } => {
+            let sig = synth_capture_cfo(snr_db, cfo);
+            let mut bytes = Vec::with_capacity(sig.len() * 4);
+            for c in &sig {
+                let i = (c.re * 2048.0).round().clamp(-2047.0, 2047.0) as i16;
+                let q = (c.im * 2048.0).round().clamp(-2047.0, 2047.0) as i16;
+                bytes.extend_from_slice(&i.to_le_bytes());
+                bytes.extend_from_slice(&q.to_le_bytes());
+            }
+            std::fs::write(&out, &bytes)?;
+            println!("wrote synth capture ({} samples, cfo {cfo} Hz) -> {out}", sig.len());
+            return Ok(());
         }
-        std::fs::write(out, &bytes)?;
-        println!("wrote synth capture ({} samples, cfo {cfo} Hz) -> {out}", sig.len());
-        return Ok(());
-    }
-
-    let sig: Vec<Complex32> = if path == "selftest" {
-        let snr_db: f64 = args.get(2).map_or(3.0, |s| s.parse().unwrap());
-        synth_capture_cfo(snr_db, 0.0)
-    } else {
-        let search_secs: f64 = args.get(2).map_or(0.6, |s| s.parse().unwrap());
-        load_sc16(path, search_secs)?
+        Cmd::Selftest { snr_db } => synth_capture_cfo(snr_db, 0.0),
+        Cmd::Decode { file, seconds } => load_sc16(&file, seconds)?,
     };
-    let mut sig = sig;
     if std::env::var("BPS_CONJ").is_ok() {
         for s in sig.iter_mut() {
             *s = s.conj();

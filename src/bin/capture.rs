@@ -7,26 +7,42 @@
 //!   capture <out.sc16> [seconds] [freq_hz] [gain_db]
 //! Defaults: 2.0 s, 527 MHz (ch 23 KQCA), 50 dB.
 
-use std::env;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::time::Instant;
 
+use clap::Parser;
+
 use bps::device::BladeRf;
 use bps::{CH23_CENTER_HZ, SYSTEM_RATE};
 
+/// Capture IQ from the bladeRF1 + XB-300 to a raw SC16 file.
+#[derive(Parser)]
+#[command(version, about)]
+struct Args {
+    /// Output SC16 file.
+    out: String,
+    /// Capture duration in seconds.
+    #[arg(default_value_t = 2.0)]
+    seconds: f64,
+    /// RX center frequency in Hz (default 527 MHz = ch23 KQCA).
+    #[arg(default_value_t = CH23_CENTER_HZ)]
+    freq: u64,
+    /// RX gain in dB.
+    #[arg(default_value_t = 50)]
+    gain: i32,
+    /// Sample rate in Hz (default = ATSC 3.0 system rate).
+    #[arg(long, default_value_t = SYSTEM_RATE)]
+    rate: u32,
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        eprintln!("usage: {} <out.sc16> [seconds] [freq_hz] [gain_db]", args[0]);
-        std::process::exit(2);
-    }
-    let path = &args[1];
-    let seconds: f64 = args.get(2).map_or(2.0, |s| s.parse().unwrap());
-    let freq: u64 = args.get(3).map_or(CH23_CENTER_HZ, |s| s.parse().unwrap());
-    let gain: i32 = args.get(4).map_or(50, |s| s.parse().unwrap());
-    // Optional 5th arg: sample rate (Hz). Default = ATSC 3.0 system rate.
-    let rate: u32 = args.get(5).map_or(SYSTEM_RATE, |s| s.parse().unwrap());
+    let args = Args::parse();
+    let path = &args.out;
+    let seconds = args.seconds;
+    let freq = args.freq;
+    let gain = args.gain;
+    let rate = args.rate;
     // Bandwidth tracks the rate (capped at the LMS6002D 28 MHz max).
     let bw: u32 = ((rate as f64 * 0.9) as u32).min(28_000_000).max(1_500_000);
 

@@ -38,12 +38,22 @@ pub struct Ldpc {
     checks: Vec<Vec<u32>>,
     /// For each variable node, the check-node indices that touch it.
     var_checks: Vec<Vec<u32>>,
+    /// Parallel to `var_checks`: the slot (position) of this variable within each
+    /// of those checks' adjacency lists. Precomputed so the BP variable-node
+    /// update is O(1) per edge instead of an O(degree) `position()` scan.
+    var_slot: Vec<Vec<u32>>,
 }
 
 impl Ldpc {
     pub fn new() -> Self {
         let (lut_a, lut_a_aux) = expand_luts();
-        let mut s = Ldpc { lut_a, lut_a_aux, checks: Vec::new(), var_checks: Vec::new() };
+        let mut s = Ldpc {
+            lut_a,
+            lut_a_aux,
+            checks: Vec::new(),
+            var_checks: Vec::new(),
+            var_slot: Vec::new(),
+        };
         s.build_h();
         s
     }
@@ -121,13 +131,16 @@ impl Ldpc {
             checks[j] = vars;
         }
         let mut var_checks: Vec<Vec<u32>> = vec![Vec::new(); N];
+        let mut var_slot: Vec<Vec<u32>> = vec![Vec::new(); N];
         for (r, vars) in checks.iter().enumerate() {
-            for &v in vars {
+            for (j, &v) in vars.iter().enumerate() {
                 var_checks[v as usize].push(r as u32);
+                var_slot[v as usize].push(j as u32);
             }
         }
         self.checks = checks;
         self.var_checks = var_checks;
+        self.var_slot = var_slot;
     }
 
     /// Hard-decision syndrome check: true if `bits` (len N) is a codeword.
@@ -180,18 +193,17 @@ impl Ldpc {
                     m_cv[r][j] = ALPHA * s * mag;
                 }
             }
-            // variable node update + hard decision
+            // variable node update + hard decision. Slots are precomputed
+            // (var_slot), so each incident edge is O(1) — no position() scan.
             for v in 0..N {
+                let (rs, js) = (&self.var_checks[v], &self.var_slot[v]);
                 let mut total = llr[v];
-                for &r in &self.var_checks[v] {
-                    // find this var's slot in check r
-                    let j = self.checks[r as usize].iter().position(|&x| x as usize == v).unwrap();
-                    total += m_cv[r as usize][j];
+                for (&r, &j) in rs.iter().zip(js) {
+                    total += m_cv[r as usize][j as usize];
                 }
                 hard[v] = if total < 0.0 { 1 } else { 0 };
-                for &r in &self.var_checks[v] {
-                    let j = self.checks[r as usize].iter().position(|&x| x as usize == v).unwrap();
-                    m_vc[r as usize][j] = total - m_cv[r as usize][j];
+                for (&r, &j) in rs.iter().zip(js) {
+                    m_vc[r as usize][j as usize] = total - m_cv[r as usize][j as usize];
                 }
             }
             if self.is_codeword(&hard) {

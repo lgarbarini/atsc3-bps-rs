@@ -13,6 +13,7 @@ path = "src/lib.rs"
 # XB-300 LNA which must be explicitly attached + enabled.
 [dependencies]
 bladerf-sys = "0.1.2"
+clap = { version = "4", features = ["derive"] }
 industrial-io = "0.6.1"
 num-complex = "0.4"
 rs-spy = "0.4.1"
@@ -41,6 +42,10 @@ path = "src/bin/pluto-capture.rs"
 [[bin]]
 name = "preamble"
 path = "src/bin/preamble.rs"
+
+[[bin]]
+name = "time-track"
+path = "src/bin/time-track.rs"
 
 [profile.release]
 opt-level = 3

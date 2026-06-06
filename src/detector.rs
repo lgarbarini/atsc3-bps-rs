@@ -1,6 +1,7 @@
 //! Bootstrap presence detection + framing on a 6.912 Msps complex buffer.
 //! Shared by the offline `bootstrap` decoder and the live `scan` tool.
 
+use std::collections::VecDeque;
 use std::f32::consts::PI;
 use std::sync::Arc;
 
@@ -9,7 +10,7 @@ use rustfft::{Fft, FftPlanner};
 
 use crate::bootstrap::{Bootstrap, Signaling};
 use crate::resample::RationalResampler;
-use crate::{BOOTSTRAP_FFT, BOOTSTRAP_RATE, C_SIZE};
+use crate::{BOOTSTRAP_FFT, BOOTSTRAP_RATE, C_SIZE, SYSTEM_RATE};
 
 const N: usize = BOOTSTRAP_FFT;
 /// A-part start offsets (@6.144) of the 4 symbols, relative to the symbol-0 peak.
@@ -32,6 +33,17 @@ pub struct FrameDecode {
     pub p0: usize,
     pub cfo_hz: f32,
     pub sig: Signaling,
+}
+
+/// A bootstrap frame acquired directly in the native 6.912 Msps stream (no
+/// resample) — for the preamble/timing decoder, which works in that domain.
+pub struct NativeFrame {
+    /// Symbol-0 A-part start in the 6.912 Msps stream.
+    pub p0_6912: usize,
+    /// Coarse CFO (Hz) from the CP-correlation phase.
+    pub cfo_hz: f32,
+    /// CP-autocorrelation metric at the plateau (lock quality, 0..1).
+    pub metric: f32,
 }
 
 pub struct Analysis {
@@ -104,10 +116,18 @@ impl Detector {
         let l = 480usize;
         let (corr, parg) = autocorr(&x, d, l);
 
-        let mut sorted = corr.clone();
-        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
-        let max = sorted.last().copied().unwrap_or(0.0);
+        // max + median for the peak/median diagnostic — WITHOUT a full
+        // O(N·logN) sort of the whole metric (~27M elements). max is a linear
+        // scan; median is quickselect (`select_nth_unstable`, O(N) average).
+        let max = corr.iter().cloned().fold(0.0f32, f32::max);
+        let median = if corr.is_empty() {
+            0.0
+        } else {
+            let mut scratch = corr.clone();
+            let mid = scratch.len() / 2;
+            scratch.select_nth_unstable_by(mid, |a, b| a.partial_cmp(b).unwrap());
+            scratch[mid]
+        };
         let peak_over_median = max / median.max(1e-9);
 
         // Per-sample coarse CFO from the CP-correlation phase: P[s] ≈ |·|·e^{jωd}
@@ -119,46 +139,48 @@ impl Detector {
             best_cfo[s] = ph * k;
         }
 
-        // Plateau peak-picking: local maxima of the metric above an absolute CP
-        // floor (noise ≈ 1/√L ≈ 0.046; a real CP is far above it even below 0 dB).
-        let thm: f32 = std::env::var("DET_THM").ok().and_then(|s| s.parse().ok()).unwrap_or(0.25);
-        let guard = 1500usize; // < 3072 symbol spacing → adjacent symbols stay distinct
-        let mut plateaus = Vec::new();
-        let mut i = 0usize;
-        let end = corr.len().saturating_sub(d + l);
-        while i < end {
-            if corr[i] > thm {
-                let lo = i.saturating_sub(guard);
-                let hi = (i + guard).min(corr.len());
-                let lmax = corr[lo..hi].iter().cloned().fold(0.0f32, f32::max);
-                if corr[i] >= lmax {
-                    plateaus.push(i);
-                    i += guard;
-                    continue;
-                }
-            }
-            i += 1;
-        }
-
-        // Identify symbol-0 CPs: a plateau with a partner ~3576 samples later
-        // (the unique symbol0→symbol1 spacing). p0 = CP start + C_SIZE.
-        let tol = 48i64;
+        // Find symbol-0 CPs (guard 1500 < 3072 symbol spacing; symbol0→symbol1
+        // spacing A_OFFSETS[1]=3576 is unique). p0 = CP start + C_SIZE; the
+        // CP-phase CFO is valid at the plateau, so copy it to a.cfo[p0].
         let mut peaks = Vec::new();
-        for (idx, &c) in plateaus.iter().enumerate() {
-            let want = c as i64 + A_OFFSETS[1] as i64;
-            let partner = plateaus[idx + 1..]
-                .iter()
-                .take_while(|&&q| (q as i64) <= want + tol)
-                .any(|&q| ((q as i64) - want).abs() <= tol);
-            if partner {
-                let p0 = c + C_SIZE;
-                if p0 + A_OFFSETS[3] + N <= x.len() {
-                    peaks.push(p0);
-                }
+        for (c, cfo, _m) in find_frames(&corr, &parg, d, l, A_OFFSETS[1], 1500, 48, BOOTSTRAP_RATE as f32, 0.25) {
+            let p0 = c + C_SIZE;
+            if p0 + A_OFFSETS[3] + N <= x.len() {
+                best_cfo[p0] = cfo;
+                peaks.push(p0);
             }
         }
 
         Analysis { x, corr, cfo: best_cfo, max, median, peak_over_median, peaks }
+    }
+
+    /// Acquire bootstrap frames **directly in the native 6.912 Msps stream**,
+    /// skipping the 8/9 resample entirely (the resample dominated `process`).
+    ///
+    /// The cyclic-prefix relationship is a property of the analog waveform:
+    /// `w(t) = w(t + 2048/6.144MHz)`. Since `2048·9/8 = 2304` is an *integer* at
+    /// 6.912 Msps, the same delay-and-correlate works on the native samples with
+    /// `d = 2304`, window `l = 540` (< the native CP length 585.9 = 520·9/8). All
+    /// other constants scale by 9/8: symbol0→symbol1 spacing `3576·9/8 = 4023`,
+    /// guard `1687`, `C_SIZE·9/8 = 585`. CFO falls out of the phase exactly as in
+    /// `process`. Used by the preamble decoder, which never needs the 6.144 ZC
+    /// signaling, so it can run without any resample.
+    pub fn acquire_6912(&self, sig: &[Complex32]) -> Vec<NativeFrame> {
+        let d = 2304usize; // 2048 · 9/8 — CP→body delay in the native stream
+        let l = 540usize; // 480 · 9/8 window (< native CP 585.9)
+        let (corr, parg) = autocorr(sig, d, l);
+        let c_native = 585usize; // C_SIZE · 9/8
+        let mut out = Vec::new();
+        // Native default floor 0.18 (< the 6.144 path's 0.25): the native stream
+        // skips the resample's ~3.07 MHz low-pass, so out-of-band noise lowers the
+        // CP metric slightly — compensate with a lower floor.
+        for (c, cfo, m) in find_frames(&corr, &parg, d, l, 4023, 1687, 54, SYSTEM_RATE as f32, 0.18) {
+            let p0 = c + c_native;
+            if p0 + 11_000 < sig.len() {
+                out.push(NativeFrame { p0_6912: p0, cfo_hz: cfo, metric: m });
+            }
+        }
+        out
     }
 
     /// Derotate a 2048-sample A-part starting at `start` in `x` by `cfo` Hz.
@@ -349,6 +371,82 @@ fn autocorr(x: &[Complex32], d: usize, l: usize) -> (Vec<f32>, Vec<f32>) {
         }
     }
     (metric, phase)
+}
+
+/// Pick CP plateaus from a delay-correlation metric and keep those that are a
+/// symbol-0 cyclic prefix — identified by a partner plateau `spacing` samples
+/// later (`±tol`), the unique symbol0→symbol1 spacing. `guard` is the local-max
+/// suppression radius (< symbol spacing). `rate` maps the correlation phase to
+/// CFO Hz. Returns `(cp_start, cfo_hz, metric)` per detected symbol 0. Shared by
+/// the 6.144 (`process`) and native-6.912 (`acquire_6912`) detectors.
+#[allow(clippy::too_many_arguments)]
+fn find_frames(
+    corr: &[f32],
+    parg: &[f32],
+    d: usize,
+    l: usize,
+    spacing: usize,
+    guard: usize,
+    tol: i64,
+    rate: f32,
+    thm_default: f32,
+) -> Vec<(usize, f32, f32)> {
+    // Absolute CP-correlation floor (noise ≈ 1/√L; a real CP is far above it
+    // even below 0 dB). `DET_THM` overrides for tuning.
+    let thm: f32 = std::env::var("DET_THM").ok().and_then(|s| s.parse().ok()).unwrap_or(thm_default);
+    // Precompute the ±guard sliding-window maximum once (O(N) monotonic deque) so
+    // the per-sample local-max test is O(1). The naive per-sample window fold is
+    // O(N·guard) and blows up on noisy captures where many samples cross `thm`.
+    let wmax = windowed_max(corr, guard);
+    let mut plateaus = Vec::new();
+    let end = corr.len().saturating_sub(d + l);
+    let mut i = 0usize;
+    while i < end {
+        if corr[i] > thm && corr[i] >= wmax[i] {
+            plateaus.push(i);
+            i += guard;
+            continue;
+        }
+        i += 1;
+    }
+    let cfo_k = rate / (2.0 * PI * d as f32);
+    let mut out = Vec::new();
+    for (idx, &c) in plateaus.iter().enumerate() {
+        let want = c as i64 + spacing as i64;
+        let partner = plateaus[idx + 1..]
+            .iter()
+            .take_while(|&&q| (q as i64) <= want + tol)
+            .any(|&q| ((q as i64) - want).abs() <= tol);
+        if partner {
+            out.push((c, parg[c] * cfo_k, corr[c]));
+        }
+    }
+    out
+}
+
+/// Sliding-window maximum: `out[i] = max(v[i-radius ..= i+radius])` (clamped to
+/// the ends), computed in O(N) with a monotonic deque of indices.
+fn windowed_max(v: &[f32], radius: usize) -> Vec<f32> {
+    let n = v.len();
+    let mut out = vec![0.0f32; n];
+    let mut dq: VecDeque<usize> = VecDeque::new();
+    let mut next = 0usize; // next index not yet pushed
+    for i in 0..n {
+        let hi = (i + radius).min(n - 1);
+        while next <= hi {
+            while dq.back().is_some_and(|&b| v[b] <= v[next]) {
+                dq.pop_back();
+            }
+            dq.push_back(next);
+            next += 1;
+        }
+        let lo = i.saturating_sub(radius);
+        while *dq.front().unwrap() < lo {
+            dq.pop_front();
+        }
+        out[i] = v[*dq.front().unwrap()];
+    }
+    out
 }
 
 /// Index of the maximum and its peak/mean ratio.
