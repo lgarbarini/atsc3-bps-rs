@@ -61,7 +61,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let dec = Decoder::new();
     let t = Instant::now();
-    let frames = dec.decode_all(&sig, args.max_peaks);
+    let ps = dec.signaling(&sig).map_or(110, |m| m.ps);
+    let frames = dec.decode_all(&sig, args.max_peaks, ps);
     let t_proc = t.elapsed().as_secs_f64();
     if frames.is_empty() {
         println!("no bootstrap detected.");

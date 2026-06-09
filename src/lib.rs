@@ -11,6 +11,7 @@ pub mod detector;
 pub mod fec;
 pub mod l1;
 pub mod ofdm;
+#[cfg(feature = "bladerf")]
 pub mod device;
 pub mod pluto;
 pub mod resample;

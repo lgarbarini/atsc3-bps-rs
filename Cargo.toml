@@ -11,8 +11,11 @@ path = "src/lib.rs"
 # `bladerf` crate, because that crate exposes no XB-300 expansion-board control
 # (and hides the raw device pointer), and our antenna path runs through the
 # XB-300 LNA which must be explicitly attached + enabled.
+[features]
+bladerf = ["dep:bladerf-sys"]
+
 [dependencies]
-bladerf-sys = "0.1.2"
+bladerf-sys = { version = "0.1.2", optional = true }
 clap = { version = "4", features = ["derive"] }
 industrial-io = "0.6.1"
 num-complex = "0.4"
@@ -22,6 +25,7 @@ rustfft = "6"
 [[bin]]
 name = "capture"
 path = "src/bin/capture.rs"
+required-features = ["bladerf"]
 
 [[bin]]
 name = "bootstrap"
@@ -30,6 +34,10 @@ path = "src/bin/bootstrap.rs"
 [[bin]]
 name = "scan"
 path = "src/bin/scan.rs"
+
+[[bin]]
+name = "scan-airspy"
+path = "src/bin/scan-airspy.rs"
 
 [[bin]]
 name = "airspy-capture"
@@ -46,6 +54,10 @@ path = "src/bin/preamble.rs"
 [[bin]]
 name = "time-track"
 path = "src/bin/time-track.rs"
+
+[[bin]]
+name = "time-track-airspy"
+path = "src/bin/time-track-airspy.rs"
 
 [profile.release]
 opt-level = 3

@@ -8,9 +8,11 @@
 //! guard-interval correlation → CFO-correct → 32K/GI-1024 OFDM demod →
 //! FEC-decode L1-Basic then L1-Detail (which carries the BPS time).
 
+use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::fs::File;
 use std::io::Read;
+use std::sync::Arc;
 
 use num_complex::Complex32;
 
@@ -19,9 +21,6 @@ use crate::l1::{decode_l1basic, decode_l1detail, encode_l1basic, Fec, L1Basic, L
 use crate::ofdm::{OfdmConfig, PreambleOfdm};
 use crate::SYSTEM_RATE;
 
-/// 32K / GI-1024 preamble (preamble_structure 110, this station's mode).
-const FFT: usize = 32768;
-const GI: usize = 1024;
 /// Minimum NORMALIZED GI correlation (|P|/energy, gain-independent) to attempt
 /// the FEC decode. Just above the noise floor (~0.10); real preamble symbols
 /// measure 0.17–0.95 and even the low end decodes (the equalizer recovers the
@@ -31,14 +30,16 @@ const GI_MIN: f32 = 0.12;
 /// The preamble configuration a bootstrap's `preamble_structure` encodes
 /// (A/321 table, from gr-atsc3 `bootstrap_cc_impl.cc`).
 pub struct PreambleMode {
+    /// Raw `preamble_structure` byte.
+    pub ps: u8,
     /// Preamble FFT size: 8192 / 16384 / 32768.
     pub fft: u32,
     /// Guard-interval length in samples.
     pub gi: u32,
     /// L1-Basic FEC mode, 1..=5.
     pub fec_mode: u8,
-    /// True only for the mode this decoder actually demodulates: 32K / GI-1024 /
-    /// FEC mode 1 (preamble_structure 110).
+    /// True for any 8K / 16K / 32K mode with FEC mode 1, which is the only
+    /// L1 FEC mode this decoder implements.
     pub supported: bool,
 }
 
@@ -64,7 +65,8 @@ pub fn preamble_mode(ps: u8) -> Option<PreambleMode> {
     };
     let off = (ps - start) as usize;
     let gi = *gis.get(off / 5)?;
-    Some(PreambleMode { fft, gi, fec_mode: (off % 5) as u8 + 1, supported: ps == 110 })
+    let fec_mode = (off % 5) as u8 + 1;
+    Some(PreambleMode { ps, fft, gi, fec_mode, supported: fec_mode == 1 })
 }
 
 /// One decoded frame: acquisition metadata + the recovered L1 structures.
@@ -88,11 +90,13 @@ impl DecodedFrame {
     }
 }
 
-/// Reusable decoder: owns the detector, the 32K OFDM demodulator, and the FEC
-/// engine (all stateless across frames, so build once and reuse).
+/// Reusable decoder: owns the detector, per-mode OFDM demodulators (one per
+/// unique FFT/GI pair, shared across the 5 FEC modes within a GI block), and
+/// the FEC engine.  All state is stateless across frames — build once, reuse.
 pub struct Decoder {
     det: Detector,
-    ofdm: PreambleOfdm,
+    /// Indexed by `preamble_structure` (0..160); `None` for out-of-range values.
+    modes: Vec<Option<Arc<PreambleOfdm>>>,
     fec: Fec,
     nbasic: usize,
 }
@@ -107,26 +111,36 @@ impl Decoder {
     pub fn new() -> Self {
         let fec = Fec::new();
         let nbasic = encode_l1basic(&fec, &L1Basic::default()).len();
-        Decoder {
-            det: Detector::new(vec![]),
-            ofdm: PreambleOfdm::new(OfdmConfig::p32k_gi1024()),
-            fec,
-            nbasic,
+
+        // Build one PreambleOfdm per unique (fft, gi) pair; the 5 FEC modes
+        // within a GI block share identical OFDM geometry so they share an Arc.
+        let mut gi_cache: HashMap<(u32, u32), Arc<PreambleOfdm>> = HashMap::new();
+        let mut modes: Vec<Option<Arc<PreambleOfdm>>> = vec![None; 160];
+        for ps in 0u8..160 {
+            if let Some(cfg) = OfdmConfig::for_preamble_structure(ps) {
+                let key = (cfg.fft as u32, cfg.gi as u32);
+                let ofdm = gi_cache
+                    .entry(key)
+                    .or_insert_with(move || Arc::new(PreambleOfdm::new(cfg)))
+                    .clone();
+                modes[ps as usize] = Some(ofdm);
+            }
         }
+        Decoder { det: Detector::new(vec![]), modes, fec, nbasic }
     }
 
-    /// Acquire every bootstrap frame in `sig` (6.912 Msps) and decode each one,
-    /// in increasing sample order. `max_peaks` caps the strongest candidates by
-    /// CP-lock metric (bounds per-frame cost on noisy captures); pass
+    /// Acquire every bootstrap frame in `sig` (6.912 Msps) and decode each one
+    /// using the OFDM configuration for `ps` (`preamble_structure` byte).
+    /// `max_peaks` caps the strongest candidates by CP-lock metric; pass
     /// `usize::MAX` for no cap.
-    pub fn decode_all(&self, sig: &[Complex32], max_peaks: usize) -> Vec<DecodedFrame> {
+    pub fn decode_all(&self, sig: &[Complex32], max_peaks: usize, ps: u8) -> Vec<DecodedFrame> {
         let mut frames = self.det.acquire_6912(sig);
         if frames.len() > max_peaks {
             frames.sort_by(|a, b| b.metric.partial_cmp(&a.metric).unwrap());
             frames.truncate(max_peaks);
         }
         frames.sort_by_key(|f| f.p0_6912);
-        frames.iter().map(|nf| self.decode_one(sig, nf)).collect()
+        frames.iter().map(|nf| self.decode_one(sig, nf, ps)).collect()
     }
 
     /// Acquire bootstrap frames (no decode) — a fast presence check, and the
@@ -156,49 +170,53 @@ impl Decoder {
     /// that fully decodes (L1-Basic+L1-Detail), or `None`. Stops at the first
     /// success instead of grinding every failing candidate — for scanning, where
     /// you only need to confirm/read one frame from the buffer you detected in.
-    pub fn first_ok(&self, sig: &[Complex32], frames: &mut [NativeFrame], max_peaks: usize) -> Option<DecodedFrame> {
+    pub fn first_ok(&self, sig: &[Complex32], frames: &mut [NativeFrame], max_peaks: usize, ps: u8) -> Option<DecodedFrame> {
         frames.sort_by(|a, b| b.metric.partial_cmp(&a.metric).unwrap());
-        frames.iter().take(max_peaks).map(|nf| self.decode_one(sig, nf)).find(DecodedFrame::ok)
+        frames.iter().take(max_peaks).map(|nf| self.decode_one(sig, nf, ps)).find(DecodedFrame::ok)
     }
 
-    /// Decode one frame's preamble given its native-domain acquisition.
-    pub fn decode_one(&self, sig: &[Complex32], nf: &NativeFrame) -> DecodedFrame {
+    /// Decode one frame's preamble given its native-domain acquisition and the
+    /// `preamble_structure` byte `ps` that identifies the OFDM mode.
+    pub fn decode_one(&self, sig: &[Complex32], nf: &NativeFrame, ps: u8) -> DecodedFrame {
         let p0_6912 = nf.p0_6912;
-        let mut f = DecodedFrame {
-            p0_6912,
-            acq: nf.metric,
-            gi: 0.0,
-            cfo: 0.0,
-            l1b: None,
-            detail: None,
+        let mut f = DecodedFrame { p0_6912, acq: nf.metric, gi: 0.0, cfo: 0.0, l1b: None, detail: None };
+
+        let Some(ofdm) = self.modes.get(ps as usize).and_then(Option::as_ref) else {
+            return f;
         };
+        let fft = ofdm.config().fft;
+        let gi  = ofdm.config().gi;
+
+        // Only FEC mode 1 is implemented; bail early on other modes so they don't
+        // silently produce wrong (non-CRC-checked) L1 output.
+        if preamble_mode(ps).map_or(true, |m| m.fec_mode != 1) {
+            return f;
+        }
 
         // Locate the first preamble OFDM symbol. The 4-symbol bootstrap is a
         // fixed ~13.8k samples at 6.912M, so the preamble start is at a fixed
-        // offset from p0 every frame — a tight window suffices.
+        // offset from p0 — a tight window suffices regardless of FFT size.
         let win_lo = p0_6912 + 11_000;
-        let win_hi = (p0_6912 + 16_000).min(sig.len().saturating_sub(FFT + GI + 1));
+        let win_hi = (p0_6912 + 16_000).min(sig.len().saturating_sub(fft + gi + 1));
         if win_hi <= win_lo {
             return f;
         }
-        // Locate the symbol start by ABSOLUTE CP correlation (sharp, robust).
         let (mut best_s, mut best_abs) = (win_lo, 0.0f32);
         for s in win_lo..win_hi {
-            let m = gi_corr(sig, s).0.norm();
+            let m = gi_corr(sig, s, fft, gi).0.norm();
             if m > best_abs {
                 best_abs = m;
                 best_s = s;
             }
         }
-        // Judge lock quality with the NORMALIZED metric at that start.
-        let (p_at, r_at) = gi_corr(sig, best_s);
+        let (p_at, r_at) = gi_corr(sig, best_s, fft, gi);
         let gi_norm = p_at.norm() / r_at.max(1e-12);
         f.gi = gi_norm;
 
         // Fine CFO from the GI-correlation phase atop the coarse (CP-phase) CFO.
         let coarse = nf.cfo_hz;
-        let dr = derotate(sig, best_s, FFT + GI, coarse);
-        let resid = -gi_corr(&dr, 0).0.arg() * SYSTEM_RATE as f32 / (2.0 * PI * FFT as f32);
+        let dr = derotate(sig, best_s, fft + gi, coarse);
+        let resid = -gi_corr(&dr, 0, fft, gi).0.arg() * SYSTEM_RATE as f32 / (2.0 * PI * fft as f32);
         let cfo = coarse + resid;
         f.cfo = cfo;
 
@@ -206,20 +224,18 @@ impl Decoder {
             return f;
         }
 
-        // Timing/CFO scan. Coarse CFO is the CP-phase estimate (a few hundred Hz
-        // accurate); the GI residual fine-tunes within ±105 Hz, so a ~105 Hz dcfo
-        // grid bridges the gap. Break on the first L1-Basic CRC pass (L1-Basic and
-        // L1-Detail share the symbol, so a passing L1-Basic means this offset/CFO
-        // is correct; an L1-Detail failure there is channel-limited).
-        let dcfos = [0.0f32, -105.0, 105.0];
+        // Timing/CFO scan. The GI residual narrows the error to ±SYSTEM_RATE/(2·FFT)
+        // Hz; one ±step grid bridges any remaining quantization gap.
+        let step = SYSTEM_RATE as f32 / (2.0 * fft as f32);
+        let dcfos = [0.0f32, -step, step];
         'scan: for dt in [0i64] {
             let s = (best_s as i64 + dt) as usize;
-            if s + FFT + GI >= sig.len() {
+            if s + fft + gi >= sig.len() {
                 continue;
             }
             for &dcfo in &dcfos {
-                let sym = derotate(sig, s, FFT + GI, cfo + dcfo);
-                let cells = self.ofdm.demodulate(&sym);
+                let sym = derotate(sig, s, fft + gi, cfo + dcfo);
+                let cells = ofdm.demodulate(&sym);
                 if let Some(l1) = decode_l1basic(&self.fec, &cells) {
                     if cells.len() >= self.nbasic + l1.l1_detail_total_cells as usize {
                         f.detail = decode_l1detail(&self.fec, &cells[self.nbasic..], &l1);
@@ -263,35 +279,38 @@ mod tests {
 
     #[test]
     fn preamble_structure_mapping() {
-        // 110 = the station this decoder supports: 32K / GI-1024 / FEC mode 1.
         let m = preamble_mode(110).unwrap();
-        assert_eq!((m.fft, m.gi, m.fec_mode), (32768, 1024, 1));
+        assert_eq!((m.ps, m.fft, m.gi, m.fec_mode), (110, 32768, 1024, 1));
         assert!(m.supported);
         // block starts / FFT-size ranges.
-        assert_eq!(preamble_mode(0).unwrap().fft, 8192); // 8K, GI 192, mode 1
+        assert_eq!(preamble_mode(0).unwrap().fft, 8192); // 8K, GI-192, mode 1
         assert_eq!(preamble_mode(34).unwrap().fft, 8192); // last 8K
         assert_eq!(preamble_mode(35).unwrap().fft, 16384); // first 16K
         assert_eq!(preamble_mode(89).unwrap().fft, 16384); // last 16K
         assert_eq!(preamble_mode(90).unwrap().fft, 32768); // first 32K
         // FEC mode + GI decode within a block.
-        let m = preamble_mode(4).unwrap(); // 8K, GI 192, mode 5
+        let m = preamble_mode(4).unwrap(); // 8K, GI-192, mode 5
         assert_eq!((m.fft, m.gi, m.fec_mode, m.supported), (8192, 192, 5, false));
         assert!(preamble_mode(160).is_none()); // out of range
-        // every other mode is detected-but-unsupported.
-        assert!(!preamble_mode(0).unwrap().supported);
-        assert!(!preamble_mode(95).unwrap().supported); // 32K but GI-384/mode-1
+        // FEC mode 1 supported for all FFT sizes; FEC modes 2-5 unsupported.
+        assert!(preamble_mode(0).unwrap().supported);   // 8K/GI-192/mode-1
+        assert!(!preamble_mode(4).unwrap().supported);  // 8K/GI-192/mode-5
+        assert!(preamble_mode(35).unwrap().supported);  // 16K/GI-192/mode-1
+        assert!(!preamble_mode(36).unwrap().supported); // 16K/GI-192/mode-2
+        assert!(preamble_mode(95).unwrap().supported);  // 32K/GI-384/mode-1
+        assert!(!preamble_mode(96).unwrap().supported); // 32K/GI-384/mode-2
     }
 }
 
-/// Guard-interval (cyclic-prefix) correlation at lag `FFT` over `GI` samples.
+/// Guard-interval (cyclic-prefix) correlation at lag `fft` over `gi` samples.
 /// Returns the raw correlation `P` (|P| peaks at a symbol start; arg(P) gives the
 /// residual CFO) and the window energy `R`. Use |P| to locate the symbol and the
 /// normalized |P|/R to judge lock quality.
-fn gi_corr(x: &[Complex32], s: usize) -> (Complex32, f32) {
+fn gi_corr(x: &[Complex32], s: usize, fft: usize, gi: usize) -> (Complex32, f32) {
     let mut p = Complex32::new(0.0, 0.0);
     let mut e = 0.0f32;
-    for k in 0..GI {
-        let (a, b) = (x[s + k], x[s + FFT + k]);
+    for k in 0..gi {
+        let (a, b) = (x[s + k], x[s + fft + k]);
         p += a * b.conj();
         e += a.norm_sqr() + b.norm_sqr();
     }

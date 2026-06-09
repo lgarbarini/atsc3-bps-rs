@@ -281,7 +281,8 @@ fn process_window<W: Write>(
     let mut boots: Vec<usize> = dec.acquire(sig).iter().map(|f| f.p0_6912).collect();
     boots.sort_unstable();
 
-    let frames = dec.decode_all(sig, args.max_peaks);
+    let ps = dec.signaling(sig).map_or(110, |m| m.ps);
+    let frames = dec.decode_all(sig, args.max_peaks, ps);
     let decoded: Vec<_> = frames.iter().filter(|f| f.ok()).collect();
 
     let sample_ns = 1e9 / SYSTEM_RATE as f64;

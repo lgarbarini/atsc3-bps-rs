@@ -91,14 +91,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if boots.len() >= args.min_bootstraps {
             match dec.signaling(&sig) {
                 Some(m) if !m.supported => println!(
-                    "preamble: {} — UNSUPPORTED (decoder only handles 32K/GI-1024/mode-1)",
+                    "preamble: {} — UNSUPPORTED (FEC modes 2-5 not implemented)",
                     m.label()
                 ),
                 m => {
                     if let Some(m) = &m {
                         println!("preamble: {} (supported)", m.label());
                     }
-                    match dec.first_ok(&sig, &mut boots, MAX_PEAKS).and_then(|f| f.detail) {
+                    let ps = m.as_ref().map_or(110, |m| m.ps);
+                    match dec.first_ok(&sig, &mut boots, MAX_PEAKS, ps).and_then(|f| f.detail) {
                         Some(d) => println!("L1 decoded: {}", fmt_detail(&d)),
                         None => println!("bootstrap present, no L1 decode (weak/multipath)"),
                     }
@@ -145,12 +146,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mode = dec.signaling(&cap);
         let outcome = match &mode {
             Some(m) if !m.supported => {
-                println!("ATSC 3.0 — {} — UNSUPPORTED by decoder", m.label());
+                println!("ATSC 3.0 — {} — UNSUPPORTED (FEC modes 2-5 not implemented)", m.label());
                 Outcome::Unsupported(m.label())
             }
             _ => {
-                // Supported (32K) or signaling unread: decode L1 from the SAME buffer.
-                match dec.first_ok(&cap, &mut boots, MAX_PEAKS).and_then(|f| f.detail) {
+                let ps = mode.as_ref().map_or(110, |m| m.ps);
+                match dec.first_ok(&cap, &mut boots, MAX_PEAKS, ps).and_then(|f| f.detail) {
                     Some(d) => {
                         let t = fmt_detail(&d);
                         println!("ATSC 3.0 — L1 decoded, {t}");

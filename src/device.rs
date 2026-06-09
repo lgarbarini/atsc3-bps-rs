@@ -58,7 +58,7 @@ impl BladeRf {
 
     pub fn serial(&self) -> Result<String, Error> {
         // bladerf_get_serial wants a caller buffer of at least 33 bytes.
-        let mut buf = [0i8; 33];
+        let mut buf = [0u8; 33];
         unsafe {
             check(bladerf_get_serial(self.dev, buf.as_mut_ptr()), "get_serial")?;
             Ok(CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned())
