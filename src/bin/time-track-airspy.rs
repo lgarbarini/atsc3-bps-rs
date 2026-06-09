@@ -89,8 +89,22 @@ struct AirspySource {
     /// Resampled samples produced past the last window's request (carried over,
     /// but discarded whenever we flush the backlog at the start of a window).
     leftover: VecDeque<Complex32>,
-    /// recv() wall-time below which a chunk was already buffered (backlog) vs.
-    /// at/above which we have caught up to the live cadence.
+    /// USB-chunk bytes that didn't fill a whole 4-real (8-byte) converter group,
+    /// prepended to the next chunk. USB bulk transfers complete on a short packet
+    /// so `recv()` chunk lengths aren't always a multiple of 8; the IqConverter's
+    /// Fs/4 rotation (groups of 4 reals) and even/odd I/Q assignment restart at
+    /// each call's buffer start with NO phase state, so a single mis-aligned
+    /// chunk would flip I/Q parity for the entire rest of the stream (acquisition
+    /// survives, but the OFDM/FEC decode then fails on every later window).
+    carry: Vec<u8>,
+    /// Wall-time one USB chunk represents at the live cadence; used to size the
+    /// "caught up" latency test and to report how much backlog we drop.
+    chunk_secs: Duration,
+    /// recv() wall-time below which a chunk was already buffered (an instant
+    /// channel pop, ~µs) vs. at/above which recv() had to *wait* for the device —
+    /// meaning the channel ran dry and we've caught up to live. The flush doesn't
+    /// feed() while draining, so a live recv blocks ~a full chunk_secs and this
+    /// threshold has wide margin.
     live_threshold: Duration,
 }
 
@@ -133,8 +147,10 @@ impl AirspySource {
                 iqc: IqConverter::new(),
                 resampler: RationalResampler::new(interp, decim, 24),
                 leftover: VecDeque::new(),
-                // half a chunk: buffered recvs return ~instantly, live recvs
-                // block ~chunk_secs.
+                carry: Vec::new(),
+                chunk_secs: Duration::from_secs_f64(chunk_secs),
+                // A buffered recv is an instant channel pop (~µs); a live recv
+                // blocks ~a full chunk. Half a chunk cleanly separates them.
                 live_threshold: Duration::from_secs_f64(chunk_secs * 0.5),
             },
             r_iq,
@@ -152,35 +168,70 @@ impl AirspySource {
     /// Convert one USB chunk of little-endian u16 reals to resampled complex IQ
     /// at the system rate, advancing the converter/resampler filter state.
     fn feed(&mut self, bytes: &[u8]) -> Vec<Complex32> {
-        let mut reals: Vec<f32> = bytes
+        // Only ever hand the converter whole 4-real (8-byte) groups so its Fs/4
+        // rotation and I/Q parity stay aligned across short/odd USB transfers;
+        // carry the 0..7-byte remainder to the next chunk (see `carry`).
+        self.carry.extend_from_slice(bytes);
+        let aligned = self.carry.len() & !7;
+        if aligned == 0 {
+            return Vec::new();
+        }
+        let mut reals: Vec<f32> = self.carry[..aligned]
             .chunks_exact(2)
             .map(|c| (u16::from_le_bytes([c[0], c[1]]) as f32 - 32768.0) * (1.0 / 32768.0))
             .collect();
+        self.carry.drain(..aligned);
         let iq = self.iqc.process_to_complex(&mut reals);
         self.resampler.process(&iq)
     }
 
-    /// Read and discard chunks (keeping filter state warm) until recv() blocks
-    /// for ~a chunk — i.e. we have drained the backlog the previous decode let
-    /// pile up and are now reading live data. Bounded by FLUSH_CAP.
-    fn flush_backlog(&mut self) -> Result<(), Box<dyn Error>> {
+    /// Drain (and DROP) the backlog the previous decode let pile up so the next
+    /// window is contiguous LIVE data. We deliberately discard stale data rather
+    /// than decode it: a window that splices pre- and post-drop samples is a
+    /// gappy patchwork the OFDM/FEC decode fails on wholesale, so falling behind
+    /// must cost dropped time, never decode ability. Returns the wall-time of
+    /// buffered data discarded.
+    ///
+    /// "Caught up to live" = two consecutive chunks whose recv() blocked for
+    /// ~a chunk (the channel ran dry). We do NOT feed() the dropped chunks — only
+    /// recv() and discard — for two reasons: (1) resampling data we're about to
+    /// throw away is pure waste, and feed() being ~half the chunk cadence makes
+    /// draining a backlog take ~2× as many iterations (it produces fresh chunks
+    /// while we drain), so we'd discard far more live data than necessary; (2)
+    /// without feed() in the loop, a live recv() blocks the FULL chunk_secs, so
+    /// the buffered-vs-live test has wide margin. Skipping feed() leaves the
+    /// IqConverter/resampler unfed across the gap — only a ~tens-of-samples filter
+    /// transient at the window's very start, long before any bootstrap. I/Q
+    /// alignment is unaffected: capture()'s feed() always consumes whole 4-real
+    /// groups via `carry`, so dropping whole chunks never shifts the parity.
+    /// Requiring two slow recvs in a row keeps a lone scheduling hiccup from
+    /// ending the flush early. Bounded by FLUSH_CAP.
+    fn flush_backlog(&mut self) -> Result<Duration, Box<dyn Error>> {
         self.leftover.clear();
+        let mut discarded = 0usize;
+        let mut live_streak = 0u32;
         for _ in 0..FLUSH_CAP {
             let t = Instant::now();
-            let bytes = self.recv()?;
-            let _ = self.feed(&bytes);
+            let _ = self.recv()?;
             if t.elapsed() >= self.live_threshold {
-                break;
+                live_streak += 1;
+                if live_streak >= 2 {
+                    break;
+                }
+            } else {
+                discarded += 1;
+                live_streak = 0;
             }
         }
-        Ok(())
+        Ok(self.chunk_secs.mul_f64(discarded as f64))
     }
 
     /// Flush the stale backlog, then capture a fresh contiguous window of
     /// `nsamp` system-rate complex samples. Returns the host-clock timestamp
-    /// (ns since the Unix epoch) stamped at the window's start.
-    fn capture(&mut self, nsamp: usize) -> Result<(i128, Vec<Complex32>), Box<dyn Error>> {
-        self.flush_backlog()?;
+    /// (ns since the Unix epoch) stamped at the window's start, and the wall-time
+    /// of backlog dropped to resync.
+    fn capture(&mut self, nsamp: usize) -> Result<(i128, Vec<Complex32>, Duration), Box<dyn Error>> {
+        let dropped = self.flush_backlog()?;
         let host0 = now_ns();
         let mut out: Vec<Complex32> = Vec::with_capacity(nsamp + (1 << 16));
         while out.len() < nsamp {
@@ -188,7 +239,7 @@ impl AirspySource {
             out.extend(self.feed(&bytes));
         }
         out.truncate(nsamp);
-        Ok((host0, out))
+        Ok((host0, out, dropped))
     }
 }
 
@@ -260,7 +311,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         if args.seconds > 0.0 && start.elapsed().as_secs_f64() >= args.seconds {
             break;
         }
-        let (host0, sig) = src.capture(nsamp)?;
+        let (host0, sig, dropped) = src.capture(nsamp)?;
+        // Each window drops the in-flight backlog that piled up during the prior
+        // decode (~the USB queue depth) — that's the normal streaming gap. Only
+        // warn when the drop is large enough to mean the host can't keep up with
+        // real time even while flushing (feed() slower than the chunk cadence).
+        if dropped >= Duration::from_millis(500) {
+            eprintln!(
+                "  ⚠ host can't keep up with real time — dropped ~{:.0} ms to resync",
+                dropped.as_secs_f64() * 1e3
+            );
+        }
         process_window(&dec, &sig, Some(host0), &args, &mut w, &mut frame_idx)?;
     }
     Ok(())

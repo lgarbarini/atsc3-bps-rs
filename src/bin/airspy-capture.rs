@@ -84,6 +84,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("resampling {r_iq} -> {SYSTEM_RATE} (interp {interp} / decim {decim})");
     let mut resampler = RationalResampler::new(interp, decim, 24);
     let mut iqc = IqConverter::new();
+    // USB bulk transfers complete on a short packet, so `recv()` chunk lengths
+    // aren't always a multiple of 8 bytes (4 reals). The IqConverter's Fs/4
+    // rotation and even/odd I/Q assignment restart at each call's buffer start
+    // with no phase state, so a single mis-aligned chunk flips I/Q parity for
+    // the rest of the stream. Carry the sub-group remainder between chunks.
+    let mut carry: Vec<u8> = Vec::new();
 
     // Put the device into RX (receiver) mode before streaming. Without this the
     // bulk endpoint produces no data, the streaming thread hits its consecutive
@@ -102,14 +108,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     while written < target_out && start.elapsed() < Duration::from_secs_f64(seconds + 3.0) {
         match reader.recv() {
             Some(Ok(bytes)) => {
-                // bytes: little-endian u16 real samples (12-bit data in high bits)
-                let mut reals: Vec<f32> = bytes
+                // bytes: little-endian u16 real samples (12-bit data in high bits).
+                // Only convert whole 4-real (8-byte) groups so the Fs/4 rotation
+                // and I/Q parity stay aligned; carry the remainder to next chunk.
+                carry.extend_from_slice(&bytes);
+                let aligned = carry.len() & !7;
+                if aligned == 0 {
+                    continue;
+                }
+                let mut reals: Vec<f32> = carry[..aligned]
                     .chunks_exact(2)
                     .map(|c| {
                         let v = u16::from_le_bytes([c[0], c[1]]);
                         (v as f32 - 32768.0) * (1.0 / 32768.0)
                     })
                     .collect();
+                carry.drain(..aligned);
                 // real -> complex IQ at the device rate (decimates 2:1 internally)
                 let iq: Vec<Complex32> = iqc.process_to_complex(&mut reals);
                 // resample to 6.912 Msps and write SC16 (Q11)
