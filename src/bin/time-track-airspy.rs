@@ -67,6 +67,11 @@ struct Args {
     /// Cap the strongest bootstrap candidates decoded per window (by CP lock).
     #[arg(long, default_value_t = 64)]
     max_peaks: usize,
+    /// Override preamble_structure byte (0–159) instead of auto-detecting from the
+    /// bootstrap signaling. Use when signaling fails on weak/8K stations.
+    /// e.g. 20 = 8K FFT GI-1024 mode 1, 110 = 32K FFT GI-1024 mode 1.
+    #[arg(long)]
+    ps: Option<u8>,
 }
 
 fn gcd(a: u32, b: u32) -> u32 {
@@ -342,7 +347,13 @@ fn process_window<W: Write>(
     let mut boots: Vec<usize> = dec.acquire(sig).iter().map(|f| f.p0_6912).collect();
     boots.sort_unstable();
 
-    let ps = dec.signaling(sig).map_or(110, |m| m.ps);
+    let ps = args.ps.unwrap_or_else(|| match dec.signaling(sig) {
+        Some(m) => m.ps,
+        None => {
+            eprintln!("  [signaling failed — using ps=110 fallback, try --ps <value>]");
+            110
+        }
+    });
     let frames = dec.decode_all(sig, args.max_peaks, ps);
     let decoded: Vec<_> = frames.iter().filter(|f| f.ok()).collect();
 

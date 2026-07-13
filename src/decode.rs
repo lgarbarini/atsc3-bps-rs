@@ -17,7 +17,7 @@ use std::sync::Arc;
 use num_complex::Complex32;
 
 use crate::detector::{Detector, NativeFrame};
-use crate::l1::{decode_l1basic, decode_l1detail, encode_l1basic, Fec, L1Basic, L1Detail};
+use crate::l1::{basic_cell_count, decode_l1basic, decode_l1detail, Fec, L1Basic, L1Detail};
 use crate::ofdm::{OfdmConfig, PreambleOfdm};
 use crate::SYSTEM_RATE;
 
@@ -66,7 +66,7 @@ pub fn preamble_mode(ps: u8) -> Option<PreambleMode> {
     let off = (ps - start) as usize;
     let gi = *gis.get(off / 5)?;
     let fec_mode = (off % 5) as u8 + 1;
-    Some(PreambleMode { ps, fft, gi, fec_mode, supported: fec_mode == 1 })
+    Some(PreambleMode { ps, fft, gi, fec_mode, supported: fec_mode <= 3 })
 }
 
 /// One decoded frame: acquisition metadata + the recovered L1 structures.
@@ -98,7 +98,6 @@ pub struct Decoder {
     /// Indexed by `preamble_structure` (0..160); `None` for out-of-range values.
     modes: Vec<Option<Arc<PreambleOfdm>>>,
     fec: Fec,
-    nbasic: usize,
 }
 
 impl Default for Decoder {
@@ -110,10 +109,6 @@ impl Default for Decoder {
 impl Decoder {
     pub fn new() -> Self {
         let fec = Fec::new();
-        let nbasic = encode_l1basic(&fec, &L1Basic::default()).len();
-
-        // Build one PreambleOfdm per unique (fft, gi) pair; the 5 FEC modes
-        // within a GI block share identical OFDM geometry so they share an Arc.
         let mut gi_cache: HashMap<(u32, u32), Arc<PreambleOfdm>> = HashMap::new();
         let mut modes: Vec<Option<Arc<PreambleOfdm>>> = vec![None; 160];
         for ps in 0u8..160 {
@@ -126,7 +121,7 @@ impl Decoder {
                 modes[ps as usize] = Some(ofdm);
             }
         }
-        Decoder { det: Detector::new(vec![]), modes, fec, nbasic }
+        Decoder { det: Detector::new(vec![]), modes, fec }
     }
 
     /// Acquire every bootstrap frame in `sig` (6.912 Msps) and decode each one
@@ -187,9 +182,9 @@ impl Decoder {
         let fft = ofdm.config().fft;
         let gi  = ofdm.config().gi;
 
-        // Only FEC mode 1 is implemented; bail early on other modes so they don't
-        // silently produce wrong (non-CRC-checked) L1 output.
-        if preamble_mode(ps).map_or(true, |m| m.fec_mode != 1) {
+        // Only FEC modes 1-3 (QPSK) are implemented; modes 4-5 (16/64QAM) bail early.
+        let fec_mode = preamble_mode(ps).map_or(1, |m| m.fec_mode);
+        if fec_mode > 3 {
             return f;
         }
 
@@ -220,7 +215,9 @@ impl Decoder {
         let cfo = coarse + resid;
         f.cfo = cfo;
 
+        eprintln!("[dbg] ps={ps} fft={fft} gi={gi} gi_norm={gi_norm:.4} cfo={cfo:.1} best_s={best_s}");
         if gi_norm < GI_MIN {
+            eprintln!("[dbg] FAIL: gi_norm {gi_norm:.4} < GI_MIN {GI_MIN}");
             return f;
         }
 
@@ -235,10 +232,26 @@ impl Decoder {
             }
             for &dcfo in &dcfos {
                 let sym = derotate(sig, s, fft + gi, cfo + dcfo);
-                let cells = ofdm.demodulate(&sym);
-                if let Some(l1) = decode_l1basic(&self.fec, &cells) {
-                    if cells.len() >= self.nbasic + l1.l1_detail_total_cells as usize {
-                        f.detail = decode_l1detail(&self.fec, &cells[self.nbasic..], &l1);
+                let mut cells = ofdm.demodulate(&sym);
+                eprintln!("[dbg]   dcfo={dcfo:.1} cells={} basic_needed={}", cells.len(), basic_cell_count(fec_mode));
+                if let Some(l1) = decode_l1basic(&self.fec, &cells, fec_mode) {
+                    eprintln!("[dbg]   L1B DECODE OK: detail_cells={}", l1.l1_detail_total_cells);
+                    let nb = basic_cell_count(fec_mode);
+                    let total_needed = nb + l1.l1_detail_total_cells as usize;
+                    // L1-Detail may overflow the first preamble OFDM symbol (common
+                    // with 8K FFT). Fetch additional consecutive preamble symbols.
+                    let mut sym_n = 1usize;
+                    while cells.len() < total_needed && sym_n < 8 {
+                        let sn = s + sym_n * (fft + gi);
+                        if sn + fft + gi > sig.len() {
+                            break;
+                        }
+                        let extra = derotate(sig, sn, fft + gi, cfo + dcfo);
+                        cells.extend_from_slice(&ofdm.demodulate(&extra));
+                        sym_n += 1;
+                    }
+                    if cells.len() >= total_needed {
+                        f.detail = decode_l1detail(&self.fec, &cells[nb..], &l1);
                     }
                     f.l1b = Some(l1);
                     break 'scan;
@@ -292,13 +305,19 @@ mod tests {
         let m = preamble_mode(4).unwrap(); // 8K, GI-192, mode 5
         assert_eq!((m.fft, m.gi, m.fec_mode, m.supported), (8192, 192, 5, false));
         assert!(preamble_mode(160).is_none()); // out of range
-        // FEC mode 1 supported for all FFT sizes; FEC modes 2-5 unsupported.
+        // FEC modes 1-3 (QPSK) supported; modes 4-5 (16/64QAM) unsupported.
         assert!(preamble_mode(0).unwrap().supported);   // 8K/GI-192/mode-1
+        assert!(preamble_mode(1).unwrap().supported);   // 8K/GI-192/mode-2
+        assert!(preamble_mode(2).unwrap().supported);   // 8K/GI-192/mode-3
+        assert!(!preamble_mode(3).unwrap().supported);  // 8K/GI-192/mode-4
         assert!(!preamble_mode(4).unwrap().supported);  // 8K/GI-192/mode-5
         assert!(preamble_mode(35).unwrap().supported);  // 16K/GI-192/mode-1
-        assert!(!preamble_mode(36).unwrap().supported); // 16K/GI-192/mode-2
+        assert!(preamble_mode(36).unwrap().supported);  // 16K/GI-192/mode-2
+        assert!(preamble_mode(37).unwrap().supported);  // 16K/GI-192/mode-3
+        assert!(!preamble_mode(38).unwrap().supported); // 16K/GI-192/mode-4
         assert!(preamble_mode(95).unwrap().supported);  // 32K/GI-384/mode-1
-        assert!(!preamble_mode(96).unwrap().supported); // 32K/GI-384/mode-2
+        assert!(preamble_mode(96).unwrap().supported);  // 32K/GI-384/mode-2
+        assert!(!preamble_mode(98).unwrap().supported); // 32K/GI-384/mode-4
     }
 }
 

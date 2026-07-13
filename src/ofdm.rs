@@ -238,16 +238,22 @@ impl PreambleOfdm {
         }
         interpolate_channel(&mut chan, &self.ref_idx);
 
-        // Matched-filter (MRC) combine, NOT zero-forcing. ZF divides by the
-        // channel (`* conj(h)/|h|²`), which on a deep-fade carrier amplifies the
-        // noise — yet the L1 LLRs use a fixed scale, so a noise-dominated cell is
-        // fed to the LDPC with full confidence and poisons the block. The matched
-        // filter (`* conj(h)`, no division) instead leaves faded carriers with
-        // SMALL magnitude, i.e. low LLR confidence (|h|² soft weight). The LDPC is
-        // min-sum (scale-invariant), so only this per-cell RELATIVE reliability
-        // matters — exactly what coded OFDM in frequency-selective fading needs.
+        // Estimate mean channel power from pilots so we can normalise the MRC
+        // output to a fixed amplitude regardless of absolute signal level.  Without
+        // this, MRC produces cells proportional to |h|² × data_amp: for strong
+        // signals the cells are large and LLRs are well-conditioned; for weak
+        // stations (e.g. 8K preambles at the edge of coverage) |h| is tiny and the
+        // LLRs collapse to ~0, making min-sum BP fail despite the signal being
+        // present.  Dividing the MRC output by mean(|h|²) restores the data
+        // amplitude to ~1 (or ~|h_i|²/mean_h² for faded carriers), preserving
+        // per-carrier soft weights while fixing the global scale.
+        let mean_h2: f32 = self.ref_idx.iter()
+            .map(|&pi| chan[pi].norm_sqr())
+            .sum::<f32>() / self.ref_idx.len() as f32;
+        let norm = if mean_h2 > 1e-20 { 1.0 / mean_h2 } else { 1.0 };
+
         for i in 0..self.cfg.active {
-            active[i] = active[i] * chan[i].conj();
+            active[i] = active[i] * chan[i].conj() * norm;
         }
 
         // extract data carriers, then frequency de-interleave
@@ -531,7 +537,7 @@ mod tests {
             first_sub_num_ofdm_symbols: 100,
             ..Default::default()
         };
-        let cells = encode_l1basic(&fec, &l1);
+        let cells = encode_l1basic(&fec, &l1, 1);
         assert!(cells.len() <= ofdm.data_cells(), "L1-Basic must fit in one preamble symbol");
         let sym = ofdm.modulate(&cells);
         // multipath + noise
@@ -547,7 +553,7 @@ mod tests {
             *c += Complex32::new(0.015 * lcg(&mut s), 0.015 * lcg(&mut s));
         }
         let rx = ofdm.demodulate(&chan);
-        let dec = decode_l1basic(&fec, &rx[..cells.len()]).expect("L1-Basic decode after OFDM");
+        let dec = decode_l1basic(&fec, &rx[..cells.len()], 1).expect("L1-Basic decode after OFDM");
         assert_eq!(dec, l1);
     }
 }

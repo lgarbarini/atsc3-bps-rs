@@ -150,15 +150,17 @@ impl Ldpc {
         })
     }
 
-    /// Normalized min-sum belief-propagation decode.
-    /// `llr[i]` = log(P(bit=0)/P(bit=1)); returns (hard_bits, converged).
-    pub fn decode(&self, llr: &[f32], max_iters: usize) -> (Vec<u8>, bool) {
-        assert_eq!(llr.len(), N);
-        const ALPHA: f32 = 0.75; // min-sum normalization
-        // messages var->check and check->var, indexed parallel to adjacency.
+    /// Number of unsatisfied parity checks for `bits`.
+    pub fn syndrome_weight(&self, bits: &[u8]) -> usize {
+        self.checks.iter().filter(|vars| {
+            vars.iter().fold(0u8, |a, &v| a ^ bits[v as usize]) != 0
+        }).count()
+    }
+
+    /// Normalized min-sum BP with given `alpha`; returns (hard_bits, converged).
+    fn run_bp(&self, llr: &[f32], alpha: f32, max_iters: usize) -> (Vec<u8>, bool) {
         let mut m_vc: Vec<Vec<f32>> = self.checks.iter().map(|v| vec![0.0; v.len()]).collect();
         let mut m_cv: Vec<Vec<f32>> = self.checks.iter().map(|v| vec![0.0; v.len()]).collect();
-        // init var->check with channel LLRs
         for (r, vars) in self.checks.iter().enumerate() {
             for (j, &v) in vars.iter().enumerate() {
                 m_vc[r][j] = llr[v as usize];
@@ -166,7 +168,6 @@ impl Ldpc {
         }
         let mut hard = vec![0u8; N];
         for _ in 0..max_iters {
-            // check node update (min-sum)
             for r in 0..self.checks.len() {
                 let deg = m_vc[r].len();
                 let mut sign = 1.0f32;
@@ -175,26 +176,17 @@ impl Ldpc {
                 let mut min_idx = 0usize;
                 for j in 0..deg {
                     let x = m_vc[r][j];
-                    if x < 0.0 {
-                        sign = -sign;
-                    }
+                    if x < 0.0 { sign = -sign; }
                     let a = x.abs();
-                    if a < min1 {
-                        min2 = min1;
-                        min1 = a;
-                        min_idx = j;
-                    } else if a < min2 {
-                        min2 = a;
-                    }
+                    if a < min1 { min2 = min1; min1 = a; min_idx = j; }
+                    else if a < min2 { min2 = a; }
                 }
                 for j in 0..deg {
                     let s = if m_vc[r][j] < 0.0 { -sign } else { sign };
                     let mag = if j == min_idx { min2 } else { min1 };
-                    m_cv[r][j] = ALPHA * s * mag;
+                    m_cv[r][j] = alpha * s * mag;
                 }
             }
-            // variable node update + hard decision. Slots are precomputed
-            // (var_slot), so each incident edge is O(1) — no position() scan.
             for v in 0..N {
                 let (rs, js) = (&self.var_checks[v], &self.var_slot[v]);
                 let mut total = llr[v];
@@ -209,6 +201,24 @@ impl Ldpc {
             if self.is_codeword(&hard) {
                 return (hard, true);
             }
+        }
+        (hard, false)
+    }
+
+    /// Normalized min-sum belief-propagation decode.
+    /// `llr[i]` = log(P(bit=0)/P(bit=1)); returns (hard_bits, converged).
+    ///
+    /// Tries ALPHA=0.75 first (100 iters). If that stalls with sw≤16
+    /// (classic trapping set), retries from scratch with ALPHA=0.5 — the two
+    /// values are stuck in different pseudo-codeword fixed points, so the
+    /// second pass can escape where the first fails.
+    pub fn decode(&self, llr: &[f32], max_iters: usize) -> (Vec<u8>, bool) {
+        assert_eq!(llr.len(), N);
+        let (hard, ok) = self.run_bp(llr, 0.75, max_iters);
+        if ok { return (hard, true); }
+        if self.syndrome_weight(&hard) <= 16 {
+            let (hard2, ok2) = self.run_bp(llr, 0.5, max_iters);
+            if ok2 { return (hard2, true); }
         }
         (hard, false)
     }
@@ -279,6 +289,176 @@ fn pbit_index(tab: usize, im: usize, n: usize) -> usize {
     } else {
         M1 + (tab - M1 + n * Q2) % M2
     }
+}
+
+// ---- 6/15 rate (K=6480, N=16200) -----------------------------------------------
+
+pub const K6: usize = 6480;
+const PBITS6: usize = N - K6; // 9720
+const Q6: usize = 27;
+
+const TAB_6_15S: [[u16; 31]; 18] = [
+    [30, 27, 430, 519, 828, 1897, 1943, 2513, 2600, 2640, 3310, 3415, 4266, 5044, 5100, 5328, 5483, 5928, 6204, 6392, 6416, 6602, 7019, 7415, 7623, 8112, 8485, 8724, 8994, 9445, 9667],
+    [30, 27, 174, 188, 631, 1172, 1427, 1779, 2217, 2270, 2601, 2813, 3196, 3582, 3895, 3908, 3948, 4463, 4955, 5120, 5809, 5988, 6478, 6604, 7096, 7673, 7735, 7795, 8925, 9613, 9670],
+    [30, 27, 370, 617, 852, 910, 1030, 1326, 1521, 1606, 2118, 2248, 2909, 3214, 3413, 3623, 3742, 3752, 4317, 4694, 5300, 5687, 6039, 6100, 6232, 6491, 6621, 6860, 7304, 8542, 8634],
+    [4, 990, 1753, 7635, 8540, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [4, 933, 1415, 5666, 8745, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [4, 27, 6567, 8707, 9216, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [4, 2341, 8692, 9580, 9615, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [4, 260, 1092, 5839, 6080, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [4, 352, 3750, 4847, 7726, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [4, 4610, 6580, 9506, 9597, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [4, 2512, 2974, 4814, 9348, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [4, 1461, 4021, 5060, 7009, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [4, 1796, 2883, 5553, 8306, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [3, 1249, 5422, 7057, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [3, 3965, 6968, 9422, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [3, 1498, 2931, 5092, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [3, 27, 1090, 6215, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [3, 26, 4232, 6354, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+];
+
+/// Rate 6/15 LDPC (N=16200, K=6480): single-section staircase accumulator.
+pub struct Ldpc6_15 {
+    checks: Vec<Vec<u32>>,
+    var_checks: Vec<Vec<u32>>,
+    var_slot: Vec<Vec<u32>>,
+}
+
+impl Ldpc6_15 {
+    pub fn new() -> Self {
+        let mut s = Self { checks: Vec::new(), var_checks: Vec::new(), var_slot: Vec::new() };
+        s.build_h();
+        s
+    }
+
+    pub fn encode(&self, info: &[u8]) -> Vec<u8> {
+        assert_eq!(info.len(), K6);
+        let mut p = vec![0u8; PBITS6];
+        for (row, tab) in TAB_6_15S.iter().enumerate() {
+            let ncols = tab[0] as usize;
+            for n in 0..360 {
+                let im = row * 360 + n;
+                for &tv in &tab[1..=ncols] {
+                    let pbit = (tv as usize + n * Q6) % PBITS6;
+                    p[pbit] ^= info[im];
+                }
+            }
+        }
+        for j in 1..PBITS6 {
+            p[j] ^= p[j - 1];
+        }
+        let mut cw = vec![0u8; N];
+        cw[..K6].copy_from_slice(info);
+        for j in 0..PBITS6 {
+            cw[K6 + 360 * (j % Q6) + j / Q6] = p[j];
+        }
+        cw
+    }
+
+    fn build_h(&mut self) {
+        let mut checks: Vec<Vec<u32>> = vec![Vec::new(); PBITS6];
+        for (row, tab) in TAB_6_15S.iter().enumerate() {
+            let ncols = tab[0] as usize;
+            for n in 0..360 {
+                let im = (row * 360 + n) as u32;
+                for &tv in &tab[1..=ncols] {
+                    let pbit = (tv as usize + n * Q6) % PBITS6;
+                    checks[pbit].push(im);
+                }
+            }
+        }
+        for j in 0..PBITS6 {
+            checks[j].push(cw_pos_b(j) as u32);
+            if j > 0 {
+                checks[j].push(cw_pos_b(j - 1) as u32);
+            }
+        }
+        let mut var_checks: Vec<Vec<u32>> = vec![Vec::new(); N];
+        let mut var_slot: Vec<Vec<u32>> = vec![Vec::new(); N];
+        for (r, vars) in checks.iter().enumerate() {
+            for (j, &v) in vars.iter().enumerate() {
+                var_checks[v as usize].push(r as u32);
+                var_slot[v as usize].push(j as u32);
+            }
+        }
+        self.checks = checks;
+        self.var_checks = var_checks;
+        self.var_slot = var_slot;
+    }
+
+    pub fn is_codeword(&self, bits: &[u8]) -> bool {
+        self.checks.iter().all(|vars| vars.iter().fold(0u8, |a, &v| a ^ bits[v as usize]) == 0)
+    }
+
+    fn run_bp(&self, llr: &[f32], alpha: f32, max_iters: usize) -> (Vec<u8>, bool) {
+        let mut m_vc: Vec<Vec<f32>> = self.checks.iter().map(|v| vec![0.0; v.len()]).collect();
+        let mut m_cv: Vec<Vec<f32>> = self.checks.iter().map(|v| vec![0.0; v.len()]).collect();
+        for (r, vars) in self.checks.iter().enumerate() {
+            for (j, &v) in vars.iter().enumerate() {
+                m_vc[r][j] = llr[v as usize];
+            }
+        }
+        let mut hard = vec![0u8; N];
+        for _ in 0..max_iters {
+            for r in 0..self.checks.len() {
+                let deg = m_vc[r].len();
+                let mut sign = 1.0f32;
+                let mut min1 = f32::INFINITY;
+                let mut min2 = f32::INFINITY;
+                let mut min_idx = 0usize;
+                for j in 0..deg {
+                    let x = m_vc[r][j];
+                    if x < 0.0 { sign = -sign; }
+                    let a = x.abs();
+                    if a < min1 { min2 = min1; min1 = a; min_idx = j; }
+                    else if a < min2 { min2 = a; }
+                }
+                for j in 0..deg {
+                    let s = if m_vc[r][j] < 0.0 { -sign } else { sign };
+                    let mag = if j == min_idx { min2 } else { min1 };
+                    m_cv[r][j] = alpha * s * mag;
+                }
+            }
+            for v in 0..N {
+                let (rs, js) = (&self.var_checks[v], &self.var_slot[v]);
+                let mut total = llr[v];
+                for (&r, &j) in rs.iter().zip(js) {
+                    total += m_cv[r as usize][j as usize];
+                }
+                hard[v] = if total < 0.0 { 1 } else { 0 };
+                for (&r, &j) in rs.iter().zip(js) {
+                    m_vc[r as usize][j as usize] = total - m_cv[r as usize][j as usize];
+                }
+            }
+            if self.is_codeword(&hard) {
+                return (hard, true);
+            }
+        }
+        (hard, false)
+    }
+
+    pub fn decode(&self, llr: &[f32], max_iters: usize) -> (Vec<u8>, bool) {
+        assert_eq!(llr.len(), N);
+        let (hard, ok) = self.run_bp(llr, 0.75, max_iters);
+        if ok { return (hard, true); }
+        let n_fail = self.checks.iter().filter(|vars| {
+            vars.iter().fold(0u8, |a, &v| a ^ hard[v as usize]) != 0
+        }).count();
+        if n_fail <= 16 {
+            let (hard2, ok2) = self.run_bp(llr, 0.5, max_iters);
+            if ok2 { return (hard2, true); }
+        }
+        (hard, false)
+    }
+}
+
+impl Default for Ldpc6_15 {
+    fn default() -> Self { Self::new() }
+}
+
+fn cw_pos_b(j: usize) -> usize {
+    K6 + 360 * (j % Q6) + j / Q6
 }
 
 #[cfg(test)]

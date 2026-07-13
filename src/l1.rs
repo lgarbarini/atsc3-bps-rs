@@ -9,44 +9,67 @@
 
 use num_complex::Complex32;
 
-use crate::fec::ldpc::{Ldpc, K, N};
+use crate::fec::ldpc::{Ldpc, Ldpc6_15, K, K6, N};
 
-const NBCH: usize = K; // 3240 (rate 3/15)
 const BCH_PARITY: usize = 168;
 const CRC_POLY: u32 = 0x0021_0801;
-const MODBITS: usize = 2; // QPSK
 
-// shortening_table[0] / group_table[0]  (L1-Basic)
-const SHORT0: [usize; 9] = [4, 1, 5, 2, 8, 6, 0, 7, 3];
-const GROUP0: [usize; 36] = [
-    20, 23, 25, 32, 38, 41, 18, 9, 10, 11, 31, 24, 14, 15, 26, 40, 33, 19, 28, 34, 16, 39, 27, 30,
-    21, 44, 43, 35, 42, 36, 12, 13, 29, 22, 37, 17,
-];
-// shortening_table[1] / group_table[1]  (L1-Detail mode 1)
-const SHORT1: [usize; 9] = [7, 8, 5, 4, 1, 2, 6, 3, 0];
-const GROUP1: [usize; 36] = [
-    16, 22, 27, 30, 37, 44, 20, 23, 25, 32, 38, 41, 9, 10, 17, 18, 21, 33, 35, 14, 28, 12, 15, 19,
-    11, 24, 29, 34, 36, 13, 40, 43, 31, 26, 39, 42,
-];
+// shortening_table[0..5] / group_table[0..5]  (from A/322 / gr-atsc3)
+const SHORT0: [usize; 9]  = [4, 1, 5, 2, 8, 6, 0, 7, 3];                    // L1-Basic all modes
+const SHORT1: [usize; 9]  = [7, 8, 5, 4, 1, 2, 6, 3, 0];                    // L1-Detail mode 1
+const SHORT2: [usize; 9]  = [6, 1, 7, 8, 0, 2, 4, 3, 5];                    // L1-Detail mode 2
+const SHORT3: [usize; 18] = [0, 12, 15, 13, 2, 5, 7, 9, 8, 6, 16, 10, 14, 1, 17, 11, 4, 3]; // mode 3
+const SHORT4: [usize; 18] = [0, 15, 5, 16, 17, 1, 6, 13, 11, 4, 7, 12, 8, 14, 2, 3, 9, 10]; // mode 4
+const SHORT5: [usize; 18] = [2, 4, 5, 17, 9, 7, 1, 6, 15, 8, 10, 14, 16, 0, 11, 13, 12, 3]; // mode 5
 
-/// Per-mode FEC parameters (mode 1, rate 3/15, QPSK).
+const GROUP0: [usize; 36] = [20, 23, 25, 32, 38, 41, 18, 9, 10, 11, 31, 24, 14, 15, 26, 40, 33, 19, 28, 34, 16, 39, 27, 30, 21, 44, 43, 35, 42, 36, 12, 13, 29, 22, 37, 17];
+const GROUP1: [usize; 36] = [16, 22, 27, 30, 37, 44, 20, 23, 25, 32, 38, 41, 9, 10, 17, 18, 21, 33, 35, 14, 28, 12, 15, 19, 11, 24, 29, 34, 36, 13, 40, 43, 31, 26, 39, 42];
+const GROUP2: [usize; 36] = [9, 31, 23, 10, 11, 25, 43, 29, 36, 16, 27, 34, 26, 18, 37, 15, 13, 17, 35, 21, 20, 24, 44, 12, 22, 40, 19, 32, 38, 41, 30, 33, 14, 28, 39, 42];
+const GROUP3: [usize; 27] = [19, 37, 30, 42, 23, 44, 27, 40, 21, 34, 25, 32, 29, 24, 26, 35, 39, 20, 18, 43, 31, 36, 38, 22, 33, 28, 41];
+const GROUP4: [usize; 27] = [20, 35, 42, 39, 26, 23, 30, 18, 28, 37, 32, 27, 44, 43, 41, 40, 38, 36, 34, 33, 31, 29, 25, 24, 22, 21, 19];
+const GROUP5: [usize; 27] = [19, 37, 33, 26, 40, 43, 22, 29, 24, 35, 44, 31, 27, 20, 21, 39, 25, 42, 34, 18, 32, 38, 23, 30, 28, 36, 41];
+
+/// FEC parameters per L1 mode.
 struct FecParams {
     short: &'static [usize],
     group: &'static [usize],
-    /// Returns (nrepeat, npunctemp) given the outer-code length `nouter`.
-    rep_punct: fn(usize) -> (usize, usize),
+    nbch: usize,    // LDPC K: K (3240, rate 3/15) or K6 (6480, rate 6/15)
+    modbits: usize, // bits per symbol: 2=QPSK, 4=16QAM, 6=64QAM
+    /// Returns (nrepeat, npunctemp) given (nouter, nbch).
+    rep_punct: fn(usize, usize) -> (usize, usize),
 }
 
-fn basic_params() -> FecParams {
-    FecParams { short: &SHORT0, group: &GROUP0, rep_punct: |_nouter| (3672, 9360) }
+fn rp_basic1(_no: usize, _nb: usize) -> (usize, usize) { (3672, 9360)  }
+fn rp_basic2(_no: usize, _nb: usize) -> (usize, usize) { (0,    11460) }
+fn rp_basic3(_no: usize, _nb: usize) -> (usize, usize) { (0,    12360) }
+fn rp_basic4(_no: usize, _nb: usize) -> (usize, usize) { (0,    12292) }
+fn rp_basic5(_no: usize, _nb: usize) -> (usize, usize) { (0,    12350) }
+fn rp_det1(no: usize, nb: usize) -> (usize, usize) { (2 * ((61 * no) / 16) - 508, (7 * (nb - no)) / 2) }
+fn rp_det2(no: usize, nb: usize) -> (usize, usize) { (0, 2 * (nb - no) + 6036) }
+fn rp_det3(no: usize, nb: usize) -> (usize, usize) { (0, (11 * (nb - no)) / 16 + 4653) }
+fn rp_det4(no: usize, nb: usize) -> (usize, usize) { (0, (29 * (nb - no)) / 32 + 3200) }
+fn rp_det5(no: usize, nb: usize) -> (usize, usize) { (0, (3  * (nb - no)) / 4  + 4284) }
+
+fn basic_params(fec_mode: u8) -> FecParams {
+    let (modbits, rp): (usize, fn(usize, usize) -> (usize, usize)) = match fec_mode {
+        1 => (2, rp_basic1),
+        2 => (2, rp_basic2),
+        3 => (2, rp_basic3),
+        4 => (4, rp_basic4),
+        5 => (6, rp_basic5),
+        _ => (2, rp_basic1),
+    };
+    FecParams { short: &SHORT0, group: &GROUP0, nbch: K, modbits, rep_punct: rp }
 }
-fn detail_params() -> FecParams {
-    FecParams {
-        short: &SHORT1,
-        group: &GROUP1,
-        // L1-Detail mode 1: nrepeat = 2*((61*nouter)/16) - 508;
-        //                   npunctemp = (7*(NBCH-nouter))/2 + 0.
-        rep_punct: |nouter| (2 * ((61 * nouter) / 16) - 508, (7 * (NBCH - nouter)) / 2),
+
+fn detail_params(fec_mode: u8) -> FecParams {
+    match fec_mode {
+        1 => FecParams { short: &SHORT1, group: &GROUP1, nbch: K,  modbits: 2, rep_punct: rp_det1 },
+        2 => FecParams { short: &SHORT2, group: &GROUP2, nbch: K,  modbits: 2, rep_punct: rp_det2 },
+        3 => FecParams { short: &SHORT3, group: &GROUP3, nbch: K6, modbits: 2, rep_punct: rp_det3 },
+        4 => FecParams { short: &SHORT4, group: &GROUP4, nbch: K6, modbits: 4, rep_punct: rp_det4 },
+        5 => FecParams { short: &SHORT5, group: &GROUP5, nbch: K6, modbits: 6, rep_punct: rp_det5 },
+        _ => detail_params(1),
     }
 }
 
@@ -111,19 +134,21 @@ impl<'a> BitReader<'a> {
 // Shared FEC engine
 // ----------------------------------------------------------------------------
 pub struct Fec {
-    ldpc: Ldpc,
+    ldpc:  Ldpc,
+    ldpc6: Ldpc6_15,
     fm: Vec<u8>,
     bch_g: Vec<u8>,
 }
 
 impl Fec {
     pub fn new() -> Self {
-        Fec { ldpc: Ldpc::new(), fm: fm_randomize(), bch_g: bch_generator() }
+        Fec { ldpc: Ldpc::new(), ldpc6: Ldpc6_15::new(), fm: fm_randomize(), bch_g: bch_generator() }
     }
 
     /// Encode a byte-aligned message (signalling bits + 32-bit CRC already
-    /// appended) into QPSK cells.
+    /// appended) into cells. Supports QPSK (modes 1-3); panics for higher modes.
     fn encode_message(&self, msg_in: &[u8], p: &FecParams) -> Vec<Complex32> {
+        assert_eq!(p.modbits, 2, "encode_message: only QPSK (modes 1-3) implemented");
         let offset_bits = msg_in.len();
         assert_eq!(offset_bits % 8, 0, "message must be byte-aligned");
         let mut msg = msg_in.to_vec();
@@ -131,47 +156,52 @@ impl Fec {
         let parity = self.bch_encode(&msg);
         let nouter = offset_bits + BCH_PARITY;
 
-        let (npad, padbits) = shorten_layout(nouter);
-        let mut info = vec![0x55u8; NBCH];
+        let (npad, padbits) = shorten_layout(nouter, p.nbch);
+        let mut info = vec![0x55u8; p.nbch];
         zero_shortening(&mut info, p.short, npad, padbits, 0);
         place(&mut info, &msg);
         place(&mut info, &parity);
 
-        let cw = self.ldpc.encode(&info);
+        let cw = if p.nbch == K { self.ldpc.encode(&info) } else { self.ldpc6.encode(&info) };
 
         // group interleave (group entries are absolute codeword group indices)
         let mut t = vec![0u8; N];
-        t[..NBCH].copy_from_slice(&cw[..NBCH]);
+        t[..p.nbch].copy_from_slice(&cw[..p.nbch]);
         for (j, &blk) in p.group.iter().enumerate() {
-            t[NBCH + j * 360..NBCH + j * 360 + 360].copy_from_slice(&cw[blk * 360..blk * 360 + 360]);
+            t[p.nbch + j * 360..p.nbch + j * 360 + 360]
+                .copy_from_slice(&cw[blk * 360..blk * 360 + 360]);
         }
 
-        let (numbits, npunc, nrepeat, main) = sizes(nouter, p);
-        let out_len = NBCH + nrepeat + main;
+        let (numbits, _npunc, nrepeat, main) = sizes(nouter, p);
+        let out_len = p.nbch + nrepeat + main;
         let mut out = vec![0u8; out_len];
-        out[..NBCH].copy_from_slice(&t[..NBCH]);
-        out[NBCH..NBCH + nrepeat].copy_from_slice(&t[NBCH..NBCH + nrepeat]);
-        out[NBCH + nrepeat..out_len].copy_from_slice(&t[NBCH..NBCH + main]);
+        out[..p.nbch].copy_from_slice(&t[..p.nbch]);
+        out[p.nbch..p.nbch + nrepeat].copy_from_slice(&t[p.nbch..p.nbch + nrepeat]);
+        out[p.nbch + nrepeat..out_len].copy_from_slice(&t[p.nbch..p.nbch + main]);
 
         // zero removal
         zero_shortening(&mut out, p.short, npad, padbits, 0x55);
-        let mut comp: Vec<u8> = out.iter().take(NBCH).copied().filter(|&v| v != 0x55).collect();
+        let mut comp: Vec<u8> = out.iter().take(p.nbch).copied().filter(|&v| v != 0x55).collect();
         let count = comp.len();
-        comp.extend_from_slice(&out[NBCH..NBCH + (numbits - count)]);
+        comp.extend_from_slice(&out[p.nbch..p.nbch + (numbits - count)]);
 
-        // block interleaver + QPSK
-        let rows = comp.len() / MODBITS;
+        // block interleaver + QPSK (2 columns)
+        let rows = comp.len() / 2;
         let qp = qpsk();
         let (c1, c2) = comp.split_at(rows);
         (0..rows).map(|j| qp[((c1[j] << 1) | c2[j]) as usize]).collect()
     }
 
-    /// Decode QPSK cells back to the descrambled message bits (incl. CRC),
-    /// or None if the CRC fails. `msg_bits` is the message length (signalling+32).
+    /// Decode cells back to the descrambled message bits (incl. CRC),
+    /// or `None` if the CRC fails or the mode is not yet implemented (modbits!=2).
+    /// `msg_bits` is the message length (signalling bits + 32-bit CRC).
     fn decode_message(&self, cells: &[Complex32], p: &FecParams, msg_bits: usize) -> Option<Vec<u8>> {
+        if p.modbits != 2 {
+            return None; // 16QAM / 64QAM not yet implemented
+        }
         let nouter = msg_bits + BCH_PARITY;
-        let (numbits, npunc, nrepeat, main) = sizes(nouter, p);
-        let rows = numbits / MODBITS;
+        let (numbits, _npunc, nrepeat, main) = sizes(nouter, p);
+        let rows = numbits / 2;
         if cells.len() < rows {
             return None;
         }
@@ -179,18 +209,18 @@ impl Fec {
         let scale = 4.0f32;
         let mut llr = vec![0.0f32; numbits];
         for j in 0..rows {
-            llr[j] = cells[j].im * scale;
+            llr[j]        = cells[j].im * scale;
             llr[rows + j] = cells[j].re * scale;
         }
 
-        let (npad, padbits) = shorten_layout(nouter);
-        let mut shortened = vec![false; NBCH];
+        let (npad, padbits) = shorten_layout(nouter, p.nbch);
+        let mut shortened = vec![false; p.nbch];
         mark_shortening(&mut shortened, p.short, npad, padbits);
 
         let big = 1e6f32;
-        let mut info_llr = vec![0.0f32; NBCH];
+        let mut info_llr = vec![0.0f32; p.nbch];
         let mut idx = 0usize;
-        for i in 0..NBCH {
+        for i in 0..p.nbch {
             if shortened[i] {
                 info_llr[i] = big;
             } else {
@@ -201,32 +231,38 @@ impl Fec {
         let parity_stream = &llr[nouter..];
 
         // undo repetition + puncturing
-        let mut grouped = vec![0.0f32; N - NBCH];
+        let pbits = N - p.nbch;
+        let mut grouped = vec![0.0f32; pbits];
         for k in 0..nrepeat {
             grouped[k] += parity_stream[k];
         }
         for k in 0..main {
             grouped[k] += parity_stream[nrepeat + k];
         }
-        let _ = npunc;
 
         // undo group interleave
-        let mut par_llr = vec![0.0f32; N - NBCH];
+        let mut par_llr = vec![0.0f32; pbits];
         for (j, &blk) in p.group.iter().enumerate() {
             for k in 0..360 {
-                par_llr[(blk * 360 - NBCH) + k] = grouped[j * 360 + k];
+                par_llr[blk * 360 - p.nbch + k] = grouped[j * 360 + k];
             }
         }
 
         let mut full = vec![0.0f32; N];
-        full[..NBCH].copy_from_slice(&info_llr);
-        full[NBCH..].copy_from_slice(&par_llr);
-        let (hard, _) = self.ldpc.decode(&full, 50);
+        full[..p.nbch].copy_from_slice(&info_llr);
+        full[p.nbch..].copy_from_slice(&par_llr);
+        let (hard, syn) = if p.nbch == K {
+            self.ldpc.decode(&full, 100)
+        } else {
+            self.ldpc6.decode(&full, 100)
+        };
+        let sw = self.ldpc.syndrome_weight(&hard);
+        eprintln!("[dbg-fec] nbch={} numbits={} nrepeat={} main={} syn={} sw={}", p.nbch, numbits, nrepeat, main, syn, sw);
 
-        // de-shorten -> outer (nouter), strip BCH parity, descramble
+        // de-shorten -> extract message bits, descramble, CRC check
         let mut scrambled = Vec::with_capacity(msg_bits);
         let mut taken = 0usize;
-        for i in 0..NBCH {
+        for i in 0..p.nbch {
             if !shortened[i] {
                 if taken < msg_bits {
                     scrambled.push(hard[i]);
@@ -234,8 +270,26 @@ impl Fec {
                 taken += 1;
             }
         }
+        if syn {
+            let raw_byte0: u8 = (0..8).fold(0u8, |b, j| (b << 1) | scrambled[j]);
+            eprintln!("[dbg-bits] raw_byte0=0x{:02x} (before descramble)", raw_byte0);
+        }
         self.scramble(&mut scrambled);
-        if !check_crc32(&scrambled) {
+        if syn {
+            // print computed CRC vs stored CRC
+            let body = scrambled.len() - 32;
+            let mut crc: u32 = 0xffff_ffff;
+            for &bit in scrambled.iter().take(body) {
+                let b = bit as u32 ^ ((crc >> 31) & 1);
+                crc <<= 1;
+                if b != 0 { crc ^= CRC_POLY; }
+            }
+            let stored: u32 = (0..32).fold(0u32, |v, n| (v << 1) | scrambled[body + n] as u32);
+            eprintln!("[dbg-crc-detail] syn={} computed=0x{:08x} stored=0x{:08x}", syn, crc, stored);
+        }
+        let crc_ok = check_crc32(&scrambled);
+        eprintln!("[dbg-crc] crc_ok={}", crc_ok);
+        if !crc_ok {
             return None;
         }
         Some(scrambled)
@@ -278,9 +332,9 @@ impl Default for Fec {
     }
 }
 
-fn shorten_layout(nouter: usize) -> (usize, usize) {
-    let npad = (NBCH - nouter) / 360;
-    let padbits = (NBCH - nouter) - 360 * npad;
+fn shorten_layout(nouter: usize, nbch: usize) -> (usize, usize) {
+    let npad = (nbch - nouter) / 360;
+    let padbits = (nbch - nouter) - 360 * npad;
     (npad, padbits)
 }
 
@@ -308,12 +362,12 @@ fn mark_shortening(flags: &mut [bool], short: &[usize], npad: usize, padbits: us
 
 /// Returns (numbits, npunc, nrepeat, main).
 fn sizes(nouter: usize, p: &FecParams) -> (usize, usize, usize, usize) {
-    let (nrepeat, npunctemp) = (p.rep_punct)(nouter);
-    let nfectemp = nouter + (N - NBCH) - npunctemp;
-    let nfec = nfectemp.div_ceil(MODBITS) * MODBITS;
+    let (nrepeat, npunctemp) = (p.rep_punct)(nouter, p.nbch);
+    let nfectemp = nouter + (N - p.nbch) - npunctemp;
+    let nfec = nfectemp.div_ceil(p.modbits) * p.modbits;
     let npunc = npunctemp - (nfec - nfectemp);
     let numbits = nfec + nrepeat;
-    let main = N - NBCH - npunc;
+    let main = N - p.nbch - npunc;
     (numbits, npunc, nrepeat, main)
 }
 
@@ -433,16 +487,25 @@ impl L1Basic {
     }
 }
 
-pub fn encode_l1basic(fec: &Fec, l1: &L1Basic) -> Vec<Complex32> {
+pub fn encode_l1basic(fec: &Fec, l1: &L1Basic, fec_mode: u8) -> Vec<Complex32> {
     let mut msg = l1.pack();
     append_crc32(&mut msg);
-    fec.encode_message(&msg, &basic_params())
+    fec.encode_message(&msg, &basic_params(fec_mode))
 }
 
-pub fn decode_l1basic(fec: &Fec, cells: &[Complex32]) -> Option<L1Basic> {
+pub fn decode_l1basic(fec: &Fec, cells: &[Complex32], fec_mode: u8) -> Option<L1Basic> {
     let sig_bits = L1Basic::default().pack().len(); // 168
-    let msg = fec.decode_message(cells, &basic_params(), sig_bits + 32)?;
+    let msg = fec.decode_message(cells, &basic_params(fec_mode), sig_bits + 32)?;
     Some(L1Basic::unpack(&msg[..sig_bits]))
+}
+
+/// Number of QPSK cells occupied by L1-Basic at the given FEC mode.
+pub fn basic_cell_count(fec_mode: u8) -> usize {
+    let p = basic_params(fec_mode);
+    let msg_bits = L1Basic::default().pack().len() + 32;
+    let nouter = msg_bits + BCH_PARITY;
+    let (numbits, _, _, _) = sizes(nouter, &p);
+    numbits / p.modbits
 }
 
 // ----------------------------------------------------------------------------
@@ -626,18 +689,19 @@ fn parse_bsid(msg: &[u8], l1b: &L1Basic) -> Option<u16> {
     Some(r.try_get(16)? as u16) // L1D_bsid
 }
 
-pub fn encode_l1detail(fec: &Fec, l1: &L1Detail) -> Vec<Complex32> {
+pub fn encode_l1detail(fec: &Fec, l1: &L1Detail, fec_mode: u8) -> Vec<Complex32> {
     let mut msg = l1.pack();
     append_crc32(&mut msg);
-    fec.encode_message(&msg, &detail_params())
+    fec.encode_message(&msg, &detail_params(fec_mode))
 }
 
 /// Decode L1-Detail cells. The companion `l1b` (decoded first) fixes the message
 /// length, the time-field layout, and the per-subframe/PLP field syntax needed to
 /// locate `bsid`. Fills `time` and (best-effort) `bsid`.
 pub fn decode_l1detail(fec: &Fec, cells: &[Complex32], l1b: &L1Basic) -> Option<L1Detail> {
+    let fec_mode = l1b.l1_detail_fec_type + 1; // fec_type 0 = mode 1
     let msg_bits = l1b.l1_detail_size_bytes as usize * 8;
-    let msg = fec.decode_message(cells, &detail_params(), msg_bits)?;
+    let msg = fec.decode_message(cells, &detail_params(fec_mode), msg_bits)?;
     let signalling = &msg[..msg_bits - 32];
     let mut d = L1Detail::unpack(signalling, l1b.time_info_flag, l1b.l1_detail_size_bytes);
     d.bsid = parse_bsid(signalling, l1b);
@@ -768,16 +832,15 @@ mod tests {
     fn l1basic_roundtrip_noiseless_and_noisy() {
         let fec = Fec::new();
         let l1 = sample_basic();
-        let cells = encode_l1basic(&fec, &l1);
-        assert_eq!(decode_l1basic(&fec, &cells).unwrap(), l1);
+        let cells = encode_l1basic(&fec, &l1, 1);
+        assert_eq!(decode_l1basic(&fec, &cells, 1).unwrap(), l1);
         let noisy = add_awgn(&cells, 0.30, 7);
-        assert_eq!(decode_l1basic(&fec, &noisy).unwrap(), l1);
+        assert_eq!(decode_l1basic(&fec, &noisy, 1).unwrap(), l1);
     }
 
     #[test]
     fn l1detail_timing_roundtrip() {
         let fec = Fec::new();
-        // A realistic BPS timestamp: TAI seconds + sub-second to ns precision.
         let l1 = L1Detail {
             version: 1,
             num_rf: 0,
@@ -785,15 +848,12 @@ mod tests {
             size_bytes: 25,
             bsid: None,
         };
-        let cells = encode_l1detail(&fec, &l1);
-        // L1Basic context for the time-flag (3 = ns) and size; the simplified
-        // encoder doesn't emit the subframe/PLP/bsid section, so we only validate
-        // the time round-trip here (bsid is validated on real captures).
+        let cells = encode_l1detail(&fec, &l1, 1);
+        // l1_detail_fec_type=0 → fec_mode 1 (matches encode above)
         let l1b = L1Basic { time_info_flag: 3, l1_detail_size_bytes: 25, ..Default::default() };
         let dec = decode_l1detail(&fec, &cells, &l1b).expect("noiseless decode");
         assert_eq!(dec.time, l1.time);
         assert_eq!((dec.version, dec.num_rf, dec.size_bytes), (1, 0, 25));
-        // with noise
         let noisy = add_awgn(&cells, 0.30, 99);
         let dec = decode_l1detail(&fec, &noisy, &l1b).expect("noisy decode");
         assert_eq!(dec.time, l1.time);
