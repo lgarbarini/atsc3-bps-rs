@@ -205,11 +205,29 @@ impl Fec {
         if cells.len() < rows {
             return None;
         }
-        // QPSK demap -> bit LLRs (+ve => bit 0): b0=imag (c1), b1=real (c2)
-        let scale = 4.0f32;
+        // QPSK demap → bit LLRs (+ve ⇒ bit 0): b0=imag (c1), b1=real (c2).
+        // Adaptive scale: for unit-amplitude cells, RMS≈1 → scale≈4 is the
+        // usual 2/σ² with σ²≈0.5. Real EQ leaves residual gain/noise; estimate
+        // σ² from scatter about the QPSK square so heavily punctured mode-3
+        // L1D (CH14: only ~900 of 9720 parity bits on air) still has usable LLRs.
+        let mut mean_e = 0.0f32;
+        for c in cells.iter().take(rows) {
+            mean_e += c.re.abs() + c.im.abs();
+        }
+        mean_e /= (2 * rows) as f32;
+        let amp = mean_e.max(1e-3);
+        // Soft noise: mean squared residual from ±amp
+        let mut noise = 0.0f32;
+        for c in cells.iter().take(rows) {
+            let er = c.re.abs() - amp;
+            let ei = c.im.abs() - amp;
+            noise += er * er + ei * ei;
+        }
+        noise = (noise / (2 * rows) as f32).max(1e-4);
+        let scale = (2.0 * amp / noise).clamp(1.0, 32.0);
         let mut llr = vec![0.0f32; numbits];
         for j in 0..rows {
-            llr[j]        = cells[j].im * scale;
+            llr[j] = cells[j].im * scale;
             llr[rows + j] = cells[j].re * scale;
         }
 
@@ -251,13 +269,21 @@ impl Fec {
         let mut full = vec![0.0f32; N];
         full[..p.nbch].copy_from_slice(&info_llr);
         full[p.nbch..].copy_from_slice(&par_llr);
-        let (hard, syn) = if p.nbch == K {
-            self.ldpc.decode(&full, 100)
+        // Heavily punctured L1D mode 3 (6/15) needs more BP work than mode-1 L1B.
+        let max_iters = if p.nbch == K6 { 200 } else { 100 };
+        let (hard, syn, sw) = if p.nbch == K {
+            let (hard, syn) = self.ldpc.decode(&full, max_iters);
+            let sw = self.ldpc.syndrome_weight(&hard);
+            (hard, syn, sw)
         } else {
-            self.ldpc6.decode(&full, 100)
+            let (hard, syn) = self.ldpc6.decode(&full, max_iters);
+            let sw = self.ldpc6.syndrome_weight(&hard);
+            (hard, syn, sw)
         };
-        let sw = self.ldpc.syndrome_weight(&hard);
-        eprintln!("[dbg-fec] nbch={} numbits={} nrepeat={} main={} syn={} sw={}", p.nbch, numbits, nrepeat, main, syn, sw);
+        eprintln!(
+            "[dbg-fec] nbch={} numbits={} nrepeat={} main={} syn={} sw={} amp={:.3} scale={:.1}",
+            p.nbch, numbits, nrepeat, main, syn, sw, amp, scale
+        );
 
         // de-shorten -> extract message bits, descramble, CRC check
         let mut scrambled = Vec::with_capacity(msg_bits);
@@ -856,6 +882,33 @@ mod tests {
         assert_eq!((dec.version, dec.num_rf, dec.size_bytes), (1, 0, 25));
         let noisy = add_awgn(&cells, 0.30, 99);
         let dec = decode_l1detail(&fec, &noisy, &l1b).expect("noisy decode");
+        assert_eq!(dec.time, l1.time);
+    }
+
+    #[test]
+    fn l1detail_mode3_roundtrip() {
+        // CH14 uses L1-Detail fec_type=2 → mode 3 (rate 6/15, K=6480).
+        let fec = Fec::new();
+        let l1 = L1Detail {
+            version: 1,
+            num_rf: 0,
+            time: TimeInfo::Ns { sec: 1_780_000_000, ms: 10, us: 20, ns: 30 },
+            size_bytes: 31,
+            bsid: None,
+        };
+        let cells = encode_l1detail(&fec, &l1, 3);
+        assert_eq!(cells.len(), 657, "mode-3 size_bytes=31 cell count");
+        let l1b = L1Basic {
+            time_info_flag: 3,
+            l1_detail_size_bytes: 31,
+            l1_detail_fec_type: 2,
+            l1_detail_total_cells: cells.len() as u32,
+            ..Default::default()
+        };
+        let dec = decode_l1detail(&fec, &cells, &l1b).expect("mode-3 noiseless");
+        assert_eq!(dec.time, l1.time);
+        let noisy = add_awgn(&cells, 0.25, 42);
+        let dec = decode_l1detail(&fec, &noisy, &l1b).expect("mode-3 noisy");
         assert_eq!(dec.time, l1.time);
     }
 

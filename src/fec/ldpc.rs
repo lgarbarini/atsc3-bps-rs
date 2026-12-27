@@ -391,6 +391,12 @@ impl Ldpc6_15 {
         self.checks.iter().all(|vars| vars.iter().fold(0u8, |a, &v| a ^ bits[v as usize]) == 0)
     }
 
+    pub fn syndrome_weight(&self, bits: &[u8]) -> usize {
+        self.checks.iter().filter(|vars| {
+            vars.iter().fold(0u8, |a, &v| a ^ bits[v as usize]) != 0
+        }).count()
+    }
+
     fn run_bp(&self, llr: &[f32], alpha: f32, max_iters: usize) -> (Vec<u8>, bool) {
         let mut m_vc: Vec<Vec<f32>> = self.checks.iter().map(|v| vec![0.0; v.len()]).collect();
         let mut m_cv: Vec<Vec<f32>> = self.checks.iter().map(|v| vec![0.0; v.len()]).collect();
@@ -442,10 +448,7 @@ impl Ldpc6_15 {
         assert_eq!(llr.len(), N);
         let (hard, ok) = self.run_bp(llr, 0.75, max_iters);
         if ok { return (hard, true); }
-        let n_fail = self.checks.iter().filter(|vars| {
-            vars.iter().fold(0u8, |a, &v| a ^ hard[v as usize]) != 0
-        }).count();
-        if n_fail <= 16 {
+        if self.syndrome_weight(&hard) <= 16 {
             let (hard2, ok2) = self.run_bp(llr, 0.5, max_iters);
             if ok2 { return (hard2, true); }
         }

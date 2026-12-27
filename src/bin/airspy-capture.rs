@@ -100,12 +100,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let reader = dev.into_async_reader(8, RECOMMENDED_BUFFER_SIZE)?;
     let ctrl = reader.control_handle();
 
-    let mut out = BufWriter::with_capacity(1 << 22, File::create(path)?);
-    let target_out: u64 = (seconds * SYSTEM_RATE as f64) as u64;
-    let mut written: u64 = 0;
+    // Buffer float IQ first, then auto-scale into SC16. The Airspy real→complex
+    // path plus resampling produces peak amplitudes ~1e-3..1e-4 — far below the
+    // conventional Q11 unit (2048 == 1.0) used by Pluto/bladeRF captures. A
+    // fixed *2048 quantizer therefore rounds nearly every sample to zero and
+    // offline decode sees silence even though the live float path works.
+    let target_out: usize = (seconds * SYSTEM_RATE as f64) as usize;
+    let mut buf: Vec<Complex32> = Vec::with_capacity(target_out);
     let start = Instant::now();
 
-    while written < target_out && start.elapsed() < Duration::from_secs_f64(seconds + 3.0) {
+    while buf.len() < target_out && start.elapsed() < Duration::from_secs_f64(seconds + 3.0) {
         match reader.recv() {
             Some(Ok(bytes)) => {
                 // bytes: little-endian u16 real samples (12-bit data in high bits).
@@ -126,15 +130,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 carry.drain(..aligned);
                 // real -> complex IQ at the device rate (decimates 2:1 internally)
                 let iq: Vec<Complex32> = iqc.process_to_complex(&mut reals);
-                // resample to 6.912 Msps and write SC16 (Q11)
+                // resample to 6.912 Msps
                 let res = resampler.process(&iq);
-                for s in &res {
-                    let i = (s.re * 2048.0).round().clamp(-2047.0, 2047.0) as i16;
-                    let q = (s.im * 2048.0).round().clamp(-2047.0, 2047.0) as i16;
-                    out.write_all(&i.to_le_bytes())?;
-                    out.write_all(&q.to_le_bytes())?;
-                    written += 1;
-                }
+                let take = res.len().min(target_out - buf.len());
+                buf.extend_from_slice(&res[..take]);
             }
             Some(Err(e)) => {
                 eprintln!("stream error: {e}");
@@ -149,15 +148,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // parked in send() (the consumer has stopped reading), and dropping `reader`
     // joins a thread that never finishes — the process hangs after the summary.
     while reader.recv().is_some() {}
+
+    // Peak |I|/|Q| after skipping the first ~50 ms (resampler/converter settle).
+    // Map that peak to ~1800/2048 of Q11 full scale so soft-decision FEC keeps
+    // headroom for OFDM PAPR without crushing the noise floor to zero.
+    let skip = ((SYSTEM_RATE as f64) * 0.05) as usize;
+    let peak = buf
+        .iter()
+        .skip(skip.min(buf.len().saturating_sub(1)))
+        .fold(0.0f32, |p, s| p.max(s.re.abs()).max(s.im.abs()));
+    let scale = if peak > 1e-12 { 1800.0 / peak } else { 2048.0 };
+    println!(
+        "auto-scale: peak={peak:.6e} (after 50ms settle) → SC16 scale {scale:.1} (Q11 unit=2048)"
+    );
+
+    let mut out = BufWriter::with_capacity(1 << 22, File::create(path)?);
+    let mut clipped = 0u64;
+    for s in &buf {
+        let i = (s.re * scale).round();
+        let q = (s.im * scale).round();
+        if i.abs() > 2047.0 || q.abs() > 2047.0 {
+            clipped += 1;
+        }
+        let i = i.clamp(-2047.0, 2047.0) as i16;
+        let q = q.clamp(-2047.0, 2047.0) as i16;
+        out.write_all(&i.to_le_bytes())?;
+        out.write_all(&q.to_le_bytes())?;
+    }
     out.flush()?;
 
+    let written = buf.len() as u64;
     let dropped = ctrl.dropped_chunks();
     println!(
-        "wrote {} samples @6.912M ({:.1} MB) in {:.2}s; dropped USB chunks: {} -> {}",
+        "wrote {} samples @6.912M ({:.1} MB) in {:.2}s; dropped USB chunks: {}; clipped IQ: {} ({:.4}%) -> {}",
         written,
         written as f64 * 4.0 / 1e6,
         start.elapsed().as_secs_f64(),
         dropped,
+        clipped,
+        100.0 * clipped as f64 / written.max(1) as f64,
         path
     );
     if dropped > 0 {

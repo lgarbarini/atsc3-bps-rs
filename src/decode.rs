@@ -235,23 +235,87 @@ impl Decoder {
                 let mut cells = ofdm.demodulate(&sym);
                 eprintln!("[dbg]   dcfo={dcfo:.1} cells={} basic_needed={}", cells.len(), basic_cell_count(fec_mode));
                 if let Some(l1) = decode_l1basic(&self.fec, &cells, fec_mode) {
-                    eprintln!("[dbg]   L1B DECODE OK: detail_cells={}", l1.l1_detail_total_cells);
+                    // L1B fields that control subsequent preamble geometry:
+                    // preamble_num_symbols is zero-based (0 ⇒ 1 OFDM symbol);
+                    // preamble_reduced_carriers is Cred for symbols 1..N;
+                    // papr_reduction: 0=off, 1=TR, 2=ACE, 3=both.
+                    let n_preamble = l1.preamble_num_symbols as usize + 1;
+                    let cred = l1.preamble_reduced_carriers;
+                    let papr_tr = l1.papr_reduction == 1 || l1.papr_reduction == 3;
+                    eprintln!(
+                        "[dbg]   L1B DECODE OK: detail_cells={} size_bytes={} fec_type={} \
+                         n_preamble={} cred={} papr={} time_flag={}",
+                        l1.l1_detail_total_cells,
+                        l1.l1_detail_size_bytes,
+                        l1.l1_detail_fec_type,
+                        n_preamble,
+                        cred,
+                        l1.papr_reduction,
+                        l1.time_info_flag,
+                    );
                     let nb = basic_cell_count(fec_mode);
                     let total_needed = nb + l1.l1_detail_total_cells as usize;
                     // L1-Detail may overflow the first preamble OFDM symbol (common
-                    // with 8K FFT). Fetch additional consecutive preamble symbols.
+                    // with 8K FFT). Fetch additional consecutive preamble symbols
+                    // with Cred/PAPR geometry from L1B (first is always Cred=4).
                     let mut sym_n = 1usize;
-                    while cells.len() < total_needed && sym_n < 8 {
+                    while cells.len() < total_needed && sym_n < n_preamble.max(2).min(8) {
                         let sn = s + sym_n * (fft + gi);
                         if sn + fft + gi > sig.len() {
                             break;
                         }
                         let extra = derotate(sig, sn, fft + gi, cfo + dcfo);
-                        cells.extend_from_slice(&ofdm.demodulate(&extra));
+                        let more = if cred == 4 && !papr_tr {
+                            // Same active set as first preamble — cached H works.
+                            ofdm.demodulate_symbol(&extra, sym_n)
+                        } else {
+                            ofdm.demodulate_subsequent(&extra, sym_n, cred, papr_tr)
+                        };
+                        eprintln!(
+                            "[dbg]   sym{} cells={} (cred={} papr_tr={})",
+                            sym_n,
+                            more.len(),
+                            cred,
+                            papr_tr
+                        );
+                        cells.extend_from_slice(&more);
                         sym_n += 1;
                     }
+                    eprintln!(
+                        "[dbg]   multi-sym cells={} need={} syms={}",
+                        cells.len(),
+                        total_needed,
+                        sym_n
+                    );
                     if cells.len() >= total_needed {
-                        f.detail = decode_l1detail(&self.fec, &cells[nb..], &l1);
+                        // A/322 / gr-atsc3 framemapper: L1-Detail is block-
+                        // interleaved across preamble symbols before the flat
+                        // cell stream is packed onto OFDM symbols. Undo that
+                        // before FEC (L1-Basic is NOT interleaved).
+                        let nd = l1.l1_detail_total_cells as usize;
+                        let l1d = deinterleave_l1_detail(&cells[nb..nb + nd], n_preamble);
+                        // Soft quality: mean |cell| on L1B vs L1D (same symbol).
+                        let mean_abs = |s: &[num_complex::Complex32]| {
+                            if s.is_empty() {
+                                0.0
+                            } else {
+                                s.iter().map(|c| c.re.abs() + c.im.abs()).sum::<f32>()
+                                    / (2 * s.len()) as f32
+                            }
+                        };
+                        eprintln!(
+                            "[dbg]   cell_amp l1b={:.3} l1d={:.3} (n_preamble={})",
+                            mean_abs(&cells[..nb]),
+                            mean_abs(&l1d),
+                            n_preamble
+                        );
+                        f.detail = decode_l1detail(&self.fec, &l1d, &l1);
+                    } else {
+                        eprintln!(
+                            "[dbg]   L1D short cells: have {} need {}",
+                            cells.len(),
+                            total_needed
+                        );
                     }
                     f.l1b = Some(l1);
                     break 'scan;
@@ -260,6 +324,38 @@ impl Decoder {
         }
         f
     }
+}
+
+/// Undo the L1-Detail cell interleave across `n_preamble` preamble symbols.
+///
+/// gr-atsc3 `framemapper` (A/322) writes L1-Detail as:
+/// ```text
+/// rows = n_cells / n_preamble
+/// for i in 0..n_preamble:          # column
+///   for j in 0..rows:              # row
+///     stream.push(fec[j * n_preamble + i])
+/// stream.extend(fec[rows * n_preamble..])  # remainder, natural order
+/// ```
+/// After OFDM demod the L1D slice of the concatenated preamble cell stream is
+/// still in this order; reverse it before LDPC.
+fn deinterleave_l1_detail(interleaved: &[Complex32], n_preamble: usize) -> Vec<Complex32> {
+    let n = interleaved.len();
+    if n_preamble <= 1 || n == 0 {
+        return interleaved.to_vec();
+    }
+    let rows = n / n_preamble;
+    let mut out = vec![Complex32::new(0.0, 0.0); n];
+    let mut s = 0usize;
+    for i in 0..n_preamble {
+        for j in 0..rows {
+            out[j * n_preamble + i] = interleaved[s];
+            s += 1;
+        }
+    }
+    for k in rows * n_preamble..n {
+        out[k] = interleaved[k];
+    }
+    out
 }
 
 /// Load an interleaved little-endian SC16 (I,Q,I,Q…, Q11 scale 2048=1.0) file,
@@ -288,7 +384,25 @@ fn derotate(x: &[Complex32], start: usize, len: usize, cfo: f32) -> Vec<Complex3
 
 #[cfg(test)]
 mod tests {
-    use super::preamble_mode;
+    use super::{deinterleave_l1_detail, preamble_mode};
+    use num_complex::Complex32;
+
+    #[test]
+    fn l1d_block_deinterleave_p2() {
+        // FEC order 0..7 → TX stream with P=2: 0,2,4,6, 1,3,5,7
+        let fec: Vec<Complex32> = (0..8).map(|i| Complex32::new(i as f32, 0.0)).collect();
+        let mut tx = Vec::new();
+        let rows = 4;
+        for i in 0..2 {
+            for j in 0..rows {
+                tx.push(fec[j * 2 + i]);
+            }
+        }
+        let rx = deinterleave_l1_detail(&tx, 2);
+        for (i, c) in rx.iter().enumerate() {
+            assert_eq!(c.re, i as f32, "cell {i}");
+        }
+    }
 
     #[test]
     fn preamble_structure_mapping() {
