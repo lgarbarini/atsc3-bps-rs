@@ -1,11 +1,14 @@
-//! ATSC 3.0 L1-Basic and L1-Detail FEC chains (A/322 §6) — encoder port + inverse.
+// Copyright 2021-2023 Ron Economos (gr-atsc3); modified for this receiver.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! ATSC 3.0 L1-Basic and L1-Detail FEC chains (A/322 §6): encoder and decoder.
 //!
-//! Both use BCH-168 + LDPC short-frame (N=16200) + group interleave + repetition
-//! + puncturing + QPSK (FEC mode 1, the common, most-robust L1 mode). The chain
-//! is shared via [`Fec`]/[`FecParams`]; L1-Basic and L1-Detail differ only in the
-//! shortening/group table index and the repeat/puncture formulas, plus the
-//! signalling field layout. Ported faithfully from gr-atsc3 (V&V-verified) so the
-//! decoder is validated by exact round-trip.
+//! BCH-168, short-frame LDPC (N=16200), group interleave, repetition,
+//! puncturing and constellation mapping, shared via [`Fec`]/[`FecParams`].
+//! L1-Basic and L1-Detail differ in the shortening/group table, the
+//! repeat/puncture formulas and the field layout. Only the QPSK modes (1-3) are
+//! implemented. The encoder follows gr-atsc3 and is used to test the decoder by
+//! round trip.
 
 use num_complex::Complex32;
 
@@ -206,10 +209,8 @@ impl Fec {
             return None;
         }
         // QPSK demap → bit LLRs (+ve ⇒ bit 0): b0=imag (c1), b1=real (c2).
-        // Adaptive scale: for unit-amplitude cells, RMS≈1 → scale≈4 is the
-        // usual 2/σ² with σ²≈0.5. Real EQ leaves residual gain/noise; estimate
-        // σ² from scatter about the QPSK square so heavily punctured mode-3
-        // L1D (CH14: only ~900 of 9720 parity bits on air) still has usable LLRs.
+        // The LLR scale (2·amp/σ²) is estimated from the scatter about the QPSK
+        // square, which heavily punctured mode-3 L1-Detail needs to converge.
         let mut mean_e = 0.0f32;
         for c in cells.iter().take(rows) {
             mean_e += c.re.abs() + c.im.abs();
@@ -269,21 +270,13 @@ impl Fec {
         let mut full = vec![0.0f32; N];
         full[..p.nbch].copy_from_slice(&info_llr);
         full[p.nbch..].copy_from_slice(&par_llr);
-        // Heavily punctured L1D mode 3 (6/15) needs more BP work than mode-1 L1B.
+        // Heavily punctured rate-6/15 words need more BP iterations.
         let max_iters = if p.nbch == K6 { 200 } else { 100 };
-        let (hard, syn, sw) = if p.nbch == K {
-            let (hard, syn) = self.ldpc.decode(&full, max_iters);
-            let sw = self.ldpc.syndrome_weight(&hard);
-            (hard, syn, sw)
+        let (hard, _) = if p.nbch == K {
+            self.ldpc.decode(&full, max_iters)
         } else {
-            let (hard, syn) = self.ldpc6.decode(&full, max_iters);
-            let sw = self.ldpc6.syndrome_weight(&hard);
-            (hard, syn, sw)
+            self.ldpc6.decode(&full, max_iters)
         };
-        eprintln!(
-            "[dbg-fec] nbch={} numbits={} nrepeat={} main={} syn={} sw={} amp={:.3} scale={:.1}",
-            p.nbch, numbits, nrepeat, main, syn, sw, amp, scale
-        );
 
         // de-shorten -> extract message bits, descramble, CRC check
         let mut scrambled = Vec::with_capacity(msg_bits);
@@ -296,26 +289,8 @@ impl Fec {
                 taken += 1;
             }
         }
-        if syn {
-            let raw_byte0: u8 = (0..8).fold(0u8, |b, j| (b << 1) | scrambled[j]);
-            eprintln!("[dbg-bits] raw_byte0=0x{:02x} (before descramble)", raw_byte0);
-        }
         self.scramble(&mut scrambled);
-        if syn {
-            // print computed CRC vs stored CRC
-            let body = scrambled.len() - 32;
-            let mut crc: u32 = 0xffff_ffff;
-            for &bit in scrambled.iter().take(body) {
-                let b = bit as u32 ^ ((crc >> 31) & 1);
-                crc <<= 1;
-                if b != 0 { crc ^= CRC_POLY; }
-            }
-            let stored: u32 = (0..32).fold(0u32, |v, n| (v << 1) | scrambled[body + n] as u32);
-            eprintln!("[dbg-crc-detail] syn={} computed=0x{:08x} stored=0x{:08x}", syn, crc, stored);
-        }
-        let crc_ok = check_crc32(&scrambled);
-        eprintln!("[dbg-crc] crc_ok={}", crc_ok);
-        if !crc_ok {
+        if !check_crc32(&scrambled) {
             return None;
         }
         Some(scrambled)
@@ -566,15 +541,6 @@ pub struct L1Detail {
 }
 
 impl L1Detail {
-    fn time_flag(&self) -> u8 {
-        match self.time {
-            TimeInfo::NotIncluded => 0,
-            TimeInfo::Ms { .. } => 1,
-            TimeInfo::Us { .. } => 2,
-            TimeInfo::Ns { .. } => 3,
-        }
-    }
-
     fn pack(&self) -> Vec<u8> {
         let mut w = BitWriter::new();
         w.put(self.version as u64, 4);
@@ -887,7 +853,7 @@ mod tests {
 
     #[test]
     fn l1detail_mode3_roundtrip() {
-        // CH14 uses L1-Detail fec_type=2 → mode 3 (rate 6/15, K=6480).
+        // L1-Detail fec_type=2 is mode 3 (rate 6/15, K=6480).
         let fec = Fec::new();
         let l1 = L1Detail {
             version: 1,

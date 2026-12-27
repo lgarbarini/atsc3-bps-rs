@@ -1,15 +1,9 @@
-//! Scan a range of ATSC TV channels for an ATSC 3.0 bootstrap using an Airspy
-//! (R2/Mini), and decode L1-Basic / L1-Detail on the channels that carry one.
+//! Scan ATSC TV channels for an ATSC 3.0 bootstrap using an Airspy (R2/Mini),
+//! and decode L1-Basic / L1-Detail on the channels that carry one.
 //!
-//! Same logic as `scan` but the live source is an Airspy instead of a
-//! Pluto/LibreSDR. The Airspy covers VHF (24 MHz – 1.8 GHz) so it reaches ch7
-//! (177 MHz) where NextGen TV often lives. The Airspy is a real-sampling SDR:
-//! host-side `IqConverter` converts the real USB stream to complex IQ, then a
-//! rational resampler brings the device IQ rate to the ATSC system rate
-//! (6.912 Msps) — identical to `airspy-capture`. Each channel open, captures
-//! one `--secs` window, then closes before moving on.
-//!
-//! Supports the same `--file` offline mode as `scan`.
+//! The live USB stream is converted from real samples to complex IQ and
+//! resampled to 6.912 Msps. Each channel is opened, captured for one `--secs`
+//! window and closed. `--file` decodes a recorded SC16 capture.
 
 use std::io::Write;
 use std::time::{Duration, Instant};

@@ -2,15 +2,15 @@
 name = "bps-rx"
 version = "0.1.0"
 edition = "2021"
+license = "GPL-3.0-or-later"
+description = "ATSC 3.0 Broadcast Positioning System (BPS) time receiver"
 
 [lib]
 name = "bps"
 path = "src/lib.rs"
 
-# We talk to libbladeRF through bladerf-sys directly rather than the safe
-# `bladerf` crate, because that crate exposes no XB-300 expansion-board control
-# (and hides the raw device pointer), and our antenna path runs through the
-# XB-300 LNA which must be explicitly attached + enabled.
+# bladerf-sys is used directly because the `bladerf` crate has no XB-300
+# expansion-board control, which is needed to enable its LNA.
 [features]
 bladerf = ["dep:bladerf-sys"]
 

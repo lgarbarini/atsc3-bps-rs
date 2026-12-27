@@ -61,7 +61,7 @@ mod tests {
 
     #[test]
     fn known_centers() {
-        assert_eq!(channel_center_hz(7), Some(177_000_000)); // ch7 (the BPS station)
+        assert_eq!(channel_center_hz(7), Some(177_000_000)); // ch7
         assert_eq!(channel_center_hz(2), Some(57_000_000));
         assert_eq!(channel_center_hz(13), Some(213_000_000));
         assert_eq!(channel_center_hz(14), Some(473_000_000));

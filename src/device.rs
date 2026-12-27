@@ -1,9 +1,7 @@
-//! Thin safe-ish wrapper over `bladerf-sys` for a bladeRF1 + XB-300 RX path.
+//! Wrapper over `bladerf-sys` for a bladeRF1 + XB-300 RX path.
 //!
-//! The published `bladerf` crate is a thin wrapper over this same `-sys` crate
-//! but exposes no XB-300 expansion API and hides the raw device pointer, so it
-//! cannot enable the amplifier our antenna is wired through. We therefore drive
-//! libbladeRF directly here.
+//! The `bladerf` crate exposes no XB-300 expansion API and hides the raw device
+//! pointer, so libbladeRF is driven directly to enable the XB-300 LNA.
 
 use std::ffi::{CStr, CString};
 use std::os::raw::c_void;

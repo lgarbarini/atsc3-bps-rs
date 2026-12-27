@@ -2,7 +2,7 @@
 //! time) from a captured 6.912 Msps SC16 file.
 //!
 //! Acquires every bootstrap by cyclic-prefix autocorrelation, then per frame
-//! locates the preamble OFDM symbol, CFO-corrects, demodulates (32K/GI-1024),
+//! locates the preamble OFDM symbol, CFO-corrects, demodulates,
 //! and FEC-decodes L1-Basic then L1-Detail. The per-frame TAI time should
 //! advance by one frame period each decoded row.
 

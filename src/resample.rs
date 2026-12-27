@@ -1,8 +1,8 @@
 //! Polyphase rational resampler for complex baseband.
 //!
-//! Used to convert the 6.912 Msps bladeRF capture to the 6.144 Msps bootstrap
-//! domain (ratio 8/9), so bootstrap processing matches the A/321 / gr-atsc3
-//! construction exactly (FFT-2048, integer cyclic shifts).
+//! Used to convert 6.912 Msps to the 6.144 Msps bootstrap domain (ratio 8/9),
+//! where the A/321 FFT-2048 and integer cyclic shifts are defined, and to bring
+//! Airspy IQ to 6.912 Msps.
 
 use num_complex::Complex32;
 

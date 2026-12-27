@@ -5,7 +5,7 @@
 //!
 //! Usage:
 //!   capture <out.sc16> [seconds] [freq_hz] [gain_db]
-//! Defaults: 2.0 s, 527 MHz (ch 23 KQCA), 50 dB.
+//! Defaults: 2.0 s, 527 MHz (ch 23), 50 dB.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -25,7 +25,7 @@ struct Args {
     /// Capture duration in seconds.
     #[arg(default_value_t = 2.0)]
     seconds: f64,
-    /// RX center frequency in Hz (default 527 MHz = ch23 KQCA).
+    /// RX center frequency in Hz (default 527 MHz = ch23).
     #[arg(default_value_t = CH23_CENTER_HZ)]
     freq: u64,
     /// RX gain in dB.

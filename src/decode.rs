@@ -1,12 +1,10 @@
-//! High-level frame decode: from a 6.912 Msps complex buffer to per-frame
-//! L1-Basic / L1-Detail plus acquisition metadata. Shared by the `preamble`,
-//! `scan`, and `time-track` tools.
+//! Frame decode: from a 6.912 Msps complex buffer to per-frame L1-Basic,
+//! L1-Detail and acquisition metadata.
 //!
-//! Pipeline per frame (all in the native 6.912 Msps domain — no resample):
-//! bootstrap acquisition by cyclic-prefix autocorrelation
-//! ([`Detector::acquire_6912`]) → locate the first preamble OFDM symbol by
-//! guard-interval correlation → CFO-correct → 32K/GI-1024 OFDM demod →
-//! FEC-decode L1-Basic then L1-Detail (which carries the BPS time).
+//! Per frame: bootstrap acquisition by cyclic-prefix autocorrelation
+//! ([`Detector::acquire_6912`]), preamble symbol location by guard-interval
+//! correlation, CFO correction, OFDM demod, then FEC decode of L1-Basic and
+//! L1-Detail (which carries the BPS time).
 
 use std::collections::HashMap;
 use std::f32::consts::PI;
@@ -38,8 +36,7 @@ pub struct PreambleMode {
     pub gi: u32,
     /// L1-Basic FEC mode, 1..=5.
     pub fec_mode: u8,
-    /// True for any 8K / 16K / 32K mode with FEC mode 1, which is the only
-    /// L1 FEC mode this decoder implements.
+    /// True if the L1-Basic FEC mode is one this decoder implements (1-3, QPSK).
     pub supported: bool,
 }
 
@@ -121,7 +118,7 @@ impl Decoder {
                 modes[ps as usize] = Some(ofdm);
             }
         }
-        Decoder { det: Detector::new(vec![]), modes, fec }
+        Decoder { det: Detector::new(), modes, fec }
     }
 
     /// Acquire every bootstrap frame in `sig` (6.912 Msps) and decode each one
@@ -182,7 +179,7 @@ impl Decoder {
         let fft = ofdm.config().fft;
         let gi  = ofdm.config().gi;
 
-        // Only FEC modes 1-3 (QPSK) are implemented; modes 4-5 (16/64QAM) bail early.
+        // Modes 4-5 use 16/64QAM, which is not implemented.
         let fec_mode = preamble_mode(ps).map_or(1, |m| m.fec_mode);
         if fec_mode > 3 {
             return f;
@@ -215,14 +212,12 @@ impl Decoder {
         let cfo = coarse + resid;
         f.cfo = cfo;
 
-        eprintln!("[dbg] ps={ps} fft={fft} gi={gi} gi_norm={gi_norm:.4} cfo={cfo:.1} best_s={best_s}");
         if gi_norm < GI_MIN {
-            eprintln!("[dbg] FAIL: gi_norm {gi_norm:.4} < GI_MIN {GI_MIN}");
             return f;
         }
 
-        // Timing/CFO scan. The GI residual narrows the error to ±SYSTEM_RATE/(2·FFT)
-        // Hz; one ±step grid bridges any remaining quantization gap.
+        // The GI residual narrows the CFO error to ±SYSTEM_RATE/(2·FFT) Hz; one
+        // ±step grid covers the remaining quantization gap.
         let step = SYSTEM_RATE as f32 / (2.0 * fft as f32);
         let dcfos = [0.0f32, -step, step];
         'scan: for dt in [0i64] {
@@ -233,7 +228,6 @@ impl Decoder {
             for &dcfo in &dcfos {
                 let sym = derotate(sig, s, fft + gi, cfo + dcfo);
                 let mut cells = ofdm.demodulate(&sym);
-                eprintln!("[dbg]   dcfo={dcfo:.1} cells={} basic_needed={}", cells.len(), basic_cell_count(fec_mode));
                 if let Some(l1) = decode_l1basic(&self.fec, &cells, fec_mode) {
                     // L1B fields that control subsequent preamble geometry:
                     // preamble_num_symbols is zero-based (0 ⇒ 1 OFDM symbol);
@@ -242,17 +236,6 @@ impl Decoder {
                     let n_preamble = l1.preamble_num_symbols as usize + 1;
                     let cred = l1.preamble_reduced_carriers;
                     let papr_tr = l1.papr_reduction == 1 || l1.papr_reduction == 3;
-                    eprintln!(
-                        "[dbg]   L1B DECODE OK: detail_cells={} size_bytes={} fec_type={} \
-                         n_preamble={} cred={} papr={} time_flag={}",
-                        l1.l1_detail_total_cells,
-                        l1.l1_detail_size_bytes,
-                        l1.l1_detail_fec_type,
-                        n_preamble,
-                        cred,
-                        l1.papr_reduction,
-                        l1.time_info_flag,
-                    );
                     let nb = basic_cell_count(fec_mode);
                     let total_needed = nb + l1.l1_detail_total_cells as usize;
                     // L1-Detail may overflow the first preamble OFDM symbol (common
@@ -271,22 +254,9 @@ impl Decoder {
                         } else {
                             ofdm.demodulate_subsequent(&extra, sym_n, cred, papr_tr)
                         };
-                        eprintln!(
-                            "[dbg]   sym{} cells={} (cred={} papr_tr={})",
-                            sym_n,
-                            more.len(),
-                            cred,
-                            papr_tr
-                        );
                         cells.extend_from_slice(&more);
                         sym_n += 1;
                     }
-                    eprintln!(
-                        "[dbg]   multi-sym cells={} need={} syms={}",
-                        cells.len(),
-                        total_needed,
-                        sym_n
-                    );
                     if cells.len() >= total_needed {
                         // A/322 / gr-atsc3 framemapper: L1-Detail is block-
                         // interleaved across preamble symbols before the flat
@@ -294,28 +264,7 @@ impl Decoder {
                         // before FEC (L1-Basic is NOT interleaved).
                         let nd = l1.l1_detail_total_cells as usize;
                         let l1d = deinterleave_l1_detail(&cells[nb..nb + nd], n_preamble);
-                        // Soft quality: mean |cell| on L1B vs L1D (same symbol).
-                        let mean_abs = |s: &[num_complex::Complex32]| {
-                            if s.is_empty() {
-                                0.0
-                            } else {
-                                s.iter().map(|c| c.re.abs() + c.im.abs()).sum::<f32>()
-                                    / (2 * s.len()) as f32
-                            }
-                        };
-                        eprintln!(
-                            "[dbg]   cell_amp l1b={:.3} l1d={:.3} (n_preamble={})",
-                            mean_abs(&cells[..nb]),
-                            mean_abs(&l1d),
-                            n_preamble
-                        );
                         f.detail = decode_l1detail(&self.fec, &l1d, &l1);
-                    } else {
-                        eprintln!(
-                            "[dbg]   L1D short cells: have {} need {}",
-                            cells.len(),
-                            total_needed
-                        );
                     }
                     f.l1b = Some(l1);
                     break 'scan;

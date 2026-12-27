@@ -1,6 +1,9 @@
+// Copyright 2021-2023 Ron Economos (gr-atsc3); modified for this receiver.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! A/321 bootstrap: reference sequence generation, detection, and signaling
-//! decode. All processing is in the 6.144 Msps bootstrap domain (FFT-2048),
-//! matching the gr-atsc3 transmitter construction exactly.
+//! decode. All processing is in the 6.144 Msps bootstrap domain (FFT-2048).
+//! The sequence construction follows the gr-atsc3 transmitter.
 
 use std::sync::Arc;
 

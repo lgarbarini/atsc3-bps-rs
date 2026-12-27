@@ -1,5 +1,4 @@
-//! Bootstrap presence detection + framing on a 6.912 Msps complex buffer.
-//! Shared by the offline `bootstrap` decoder and the live `scan` tool.
+//! Bootstrap presence detection and framing on a 6.912 Msps complex buffer.
 
 use std::collections::VecDeque;
 use std::f32::consts::PI;
@@ -60,11 +59,14 @@ pub struct Analysis {
     pub peaks: Vec<usize>,
 }
 
+impl Default for Detector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Detector {
-    /// `_cfos` is retained for API compatibility (callers historically passed a
-    /// CFO search grid); the autocorrelation detector recovers CFO from the
-    /// correlation phase and no longer needs a grid.
-    pub fn new(_cfos: Vec<f32>) -> Self {
+    pub fn new() -> Self {
         let boot = Bootstrap::new();
         let nb = 8192usize;
         let mut planner = FftPlanner::<f32>::new();
@@ -79,29 +81,19 @@ impl Detector {
         &self.boot
     }
 
-    /// Resample `sig` (6.912 → 6.144) and acquire bootstrap frames by **cyclic-
-    /// prefix autocorrelation** (delay-and-correlate), the way real ATSC 3.0
-    /// receivers do it.
+    /// Resample `sig` (6.912 → 6.144) and acquire bootstrap frames by cyclic-
+    /// prefix autocorrelation (delay-and-correlate).
     ///
-    /// Every bootstrap symbol carries a plain 520-sample cyclic prefix `C` that
-    /// is an exact copy of the body tail 2048 samples later (A/321; the TX places
-    /// `bootstrap_time`'s last `C_SIZE` samples before the body). So a delay-2048
-    /// correlation over an `L`-sample window lights up at every symbol's CP. This
-    /// is fundamentally better than a ZC matched filter for *acquisition*:
-    ///   * CFO-blind — the carrier offset cancels in the self-correlation and is
-    ///     recovered from the correlation *phase*, so there is no CFO grid to
-    ///     search (and nothing to fall outside of);
-    ///   * one broad *plateau* per symbol instead of a sharp peak per multipath
-    ///     echo — multipath broadens the plateau rather than spawning hundreds of
-    ///     echo/sidelobe false alarms (the old failure mode);
-    ///   * robust well below 0 dB SNR (the CP integrates ~500 samples).
+    /// Each bootstrap symbol has a 520-sample cyclic prefix `C` that repeats the
+    /// body tail 2048 samples later (A/321), so a delay-2048 correlation peaks at
+    /// every symbol's CP. The carrier offset cancels in the self-correlation and
+    /// is recovered from the correlation phase, and multipath broadens the
+    /// plateau without adding false peaks.
     ///
     /// Symbol 0 is identified by the unique symbol0→symbol1 CP spacing
-    /// (`A_OFFSETS[1]` = 3576; every other spacing is 3072). `p0` (the symbol-0
-    /// A-part start the rest of the pipeline expects) = CP start + `C_SIZE`. The
-    /// fine ZC matched filter / signaling decode then runs per frame in
-    /// `decode_frame`; a constant CP-timing bias cancels there (relative shifts)
-    /// and is absorbed by the preamble GI search, so no fine-timing pass here.
+    /// (`A_OFFSETS[1]` = 3576; every other spacing is 3072). `p0`, the symbol-0
+    /// A-part start, is CP start + `C_SIZE`. A constant CP timing bias is harmless:
+    /// it cancels in `decode_frame` and is absorbed by the preamble GI search.
     pub fn process(&self, sig_6912: &[Complex32]) -> Analysis {
         let mut rs = RationalResampler::new(8, 9, 16);
         let mut x = rs.process(sig_6912);
@@ -154,26 +146,21 @@ impl Detector {
         Analysis { x, corr, cfo: best_cfo, max, median, peak_over_median, peaks }
     }
 
-    /// Acquire bootstrap frames **directly in the native 6.912 Msps stream**,
-    /// skipping the 8/9 resample entirely (the resample dominated `process`).
+    /// Acquire bootstrap frames in the native 6.912 Msps stream, without
+    /// resampling.
     ///
-    /// The cyclic-prefix relationship is a property of the analog waveform:
-    /// `w(t) = w(t + 2048/6.144MHz)`. Since `2048·9/8 = 2304` is an *integer* at
-    /// 6.912 Msps, the same delay-and-correlate works on the native samples with
-    /// `d = 2304`, window `l = 540` (< the native CP length 585.9 = 520·9/8). All
-    /// other constants scale by 9/8: symbol0→symbol1 spacing `3576·9/8 = 4023`,
-    /// guard `1687`, `C_SIZE·9/8 = 585`. CFO falls out of the phase exactly as in
-    /// `process`. Used by the preamble decoder, which never needs the 6.144 ZC
-    /// signaling, so it can run without any resample.
+    /// `2048·9/8 = 2304` is an integer, so delay-and-correlate works on native
+    /// samples with `d = 2304` and window `l = 540` (shorter than the native CP,
+    /// 520·9/8 = 585). The other constants scale by 9/8: symbol0→symbol1 spacing
+    /// 4023, guard 1687, `C_SIZE` 585.
     pub fn acquire_6912(&self, sig: &[Complex32]) -> Vec<NativeFrame> {
         let d = 2304usize; // 2048 · 9/8 — CP→body delay in the native stream
         let l = 540usize; // 480 · 9/8 window (< native CP 585.9)
         let (corr, parg) = autocorr(sig, d, l);
         let c_native = 585usize; // C_SIZE · 9/8
         let mut out = Vec::new();
-        // Native default floor 0.18 (< the 6.144 path's 0.25): the native stream
-        // skips the resample's ~3.07 MHz low-pass, so out-of-band noise lowers the
-        // CP metric slightly — compensate with a lower floor.
+        // Lower floor than the 6.144 path (0.25): without the resampler's ~3.07 MHz
+        // low-pass, out-of-band noise lowers the CP metric.
         for (c, cfo, m) in find_frames(&corr, &parg, d, l, 4023, 1687, 54, SYSTEM_RATE as f32, 0.18) {
             let p0 = c + c_native;
             if p0 + 11_000 < sig.len() {

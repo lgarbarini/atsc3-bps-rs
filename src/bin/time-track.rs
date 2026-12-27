@@ -10,8 +10,7 @@
 //! CSV columns: frame,p0_6912,dt_samp,dt_ns,tai_s,tai_ns,host_unix_ns,ppm,host_off_ms
 //!
 //! Live runs **streaming**: it captures a short `--window`, decodes it, and emits
-//! rows immediately, looping until `--seconds` (0 = forever / Ctrl-C). No big
-//! buffer-then-decode pass. ppm and jitter are computed *within* each window
+//! rows immediately, looping until `--seconds` (0 = forever / Ctrl-C). ppm and jitter are computed *within* each window
 //! (the inter-window decode gap breaks sample-counter continuity); host_off_ms
 //! is absolute per frame and valid across windows.
 //!

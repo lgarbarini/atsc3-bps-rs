@@ -141,8 +141,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("-");
             continue;
         }
-        // Bootstrap present = ATSC 3.0. Read the preamble_structure first: if it's
-        // a mode we don't demodulate, say so (don't masquerade it as a weak 32K).
+        // Bootstrap present = ATSC 3.0. Check preamble_structure first so an
+        // unsupported mode is reported as such.
         let mode = dec.signaling(&cap);
         let outcome = match &mode {
             Some(m) if !m.supported => {

@@ -1,10 +1,10 @@
-//! ATSC 3.0 short-frame LDPC (N=16200) for L1 signalling, rate 3/15.
+// Copyright 2021-2023 Ron Economos (gr-atsc3); modified for this receiver.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! ATSC 3.0 short-frame LDPC (N=16200) for L1 signaling, rates 3/15 and 6/15.
 //!
-//! Ported from the gr-atsc3 transmitter (A/322 §6.1.2). The encoder uses the
-//! "Type A" accumulator address tables expanded from `ldpc_tab_3_15S` with the
-//! q1/q2 group permutation. The parity-check matrix H is then derived
-//! *empirically* by encoding unit information vectors, which guarantees H is
-//! exactly consistent with the (V&V-verified) encoder rather than hand-derived.
+//! The tables and encoder follow the gr-atsc3 transmitter (A/322 §6.1.2). The
+//! decoder is normalized min-sum on the sparse Tanner graph.
 
 pub const N: usize = 16200; // codeword length (short frame)
 pub const K: usize = 3240; // NBCH_3_15: information bits into the LDPC
@@ -38,9 +38,8 @@ pub struct Ldpc {
     checks: Vec<Vec<u32>>,
     /// For each variable node, the check-node indices that touch it.
     var_checks: Vec<Vec<u32>>,
-    /// Parallel to `var_checks`: the slot (position) of this variable within each
-    /// of those checks' adjacency lists. Precomputed so the BP variable-node
-    /// update is O(1) per edge instead of an O(degree) `position()` scan.
+    /// Parallel to `var_checks`: this variable's position within each of those
+    /// checks' adjacency lists, for O(1) access per edge.
     var_slot: Vec<Vec<u32>>,
 }
 

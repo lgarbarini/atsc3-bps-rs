@@ -54,7 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut sig: Vec<Complex32> = match args.cmd {
         Cmd::Cfoscan { file, seconds } => {
             let sig = load_sc16(&file, seconds)?;
-            let det = Detector::new(vec![0.0]);
+            let det = Detector::new();
             let cfos: Vec<f32> = (-80..=80).map(|k| k as f32 * 1000.0).collect();
             println!("CFO sweep over {seconds:.1}s:");
             let mut best = (0.0f32, 0.0f32, 0.0f32);
@@ -92,9 +92,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("loaded {} samples ({:.3}s @6.912M)", sig.len(), sig.len() as f64 / 6.912e6);
 
-    // Coarse CFO grid ±20 kHz, 2 kHz steps.
-    let cfos: Vec<f32> = (-1..=1).map(|k| k as f32 * 2000.0).collect();
-    let det = Detector::new(cfos);
+    let det = Detector::new();
     let a = det.process(&sig);
 
     println!(

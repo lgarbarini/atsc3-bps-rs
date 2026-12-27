@@ -1,8 +1,8 @@
-//! ATSC 3.0 BPS receiver DSP library.
+//! ATSC 3.0 Broadcast Positioning System (BPS) receiver library.
 //!
-//! Goal: from bladeRF IQ at the ATSC 3.0 6 MHz system rate (6.912 Msps),
-//! detect the A/321 bootstrap, decode its signaling, demodulate the preamble,
-//! and recover the L1-Detail time information used for broadcast positioning.
+//! From IQ at the 6 MHz system rate (6.912 Msps): detect the A/321 bootstrap,
+//! decode its signaling, demodulate the preamble and recover the L1-Detail time
+//! used for broadcast positioning.
 
 pub mod bootstrap;
 pub mod channel;
@@ -27,10 +27,10 @@ pub fn uhf_channel_center(ch: u32) -> u64 {
 /// at which the 8k/16k/32k FFTs and guard intervals are all integer samples.
 pub const SYSTEM_RATE: u32 = 6_912_000;
 
-/// US TV channel 23 occupies 524–530 MHz; center = 527 MHz (KQCA, Sacramento).
+/// US TV channel 23 (524–530 MHz).
 pub const CH23_CENTER_HZ: u64 = 527_000_000;
 
-// ---- A/321 bootstrap structural constants (from gr-atsc3 ground truth) -----
+// ---- A/321 bootstrap structural constants -----
 
 /// Bootstrap is generated/processed at 6.144 Msps before the 9/8 resample.
 pub const BOOTSTRAP_RATE: u32 = 6_144_000;

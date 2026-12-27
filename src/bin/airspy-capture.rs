@@ -4,7 +4,7 @@
 //! resample the device IQ rate to the ATSC 3.0 system rate so the output drops
 //! straight into the offline `bootstrap` decoder.
 //!
-//! Unlike the bladeRF1, the Airspy R2 covers VHF (24 MHz–1.8 GHz), so it can
+//! The Airspy R2 covers VHF (24 MHz–1.8 GHz), so it can
 //! reach ch7 (177 MHz) where NextGen TV often lives.
 //!
 use std::fs::File;
@@ -100,11 +100,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let reader = dev.into_async_reader(8, RECOMMENDED_BUFFER_SIZE)?;
     let ctrl = reader.control_handle();
 
-    // Buffer float IQ first, then auto-scale into SC16. The Airspy real→complex
-    // path plus resampling produces peak amplitudes ~1e-3..1e-4 — far below the
-    // conventional Q11 unit (2048 == 1.0) used by Pluto/bladeRF captures. A
-    // fixed *2048 quantizer therefore rounds nearly every sample to zero and
-    // offline decode sees silence even though the live float path works.
+    // Buffer float IQ, then auto-scale into SC16: the converted and resampled
+    // Airspy samples peak around 1e-3, far below Q11 unity (2048), so a fixed
+    // scale would quantize them to zero.
     let target_out: usize = (seconds * SYSTEM_RATE as f64) as usize;
     let mut buf: Vec<Complex32> = Vec::with_capacity(target_out);
     let start = Instant::now();

@@ -1,23 +1,14 @@
-//! ATSC 3.0 BPS time-tracking tool — **Airspy** live source.
-//!
-//! Same analysis as the `time-track` binary (bootstrap-counter jitter, SDR ppm,
-//! and live host-clock offset vs broadcast TAI, with a per-decoded-frame CSV),
-//! but the live source is an Airspy (R2/Mini) instead of a Pluto/LibreSDR. The
-//! Airspy is a real-sampling SDR, so the live path converts the real USB stream
-//! to complex IQ on the host (`IqConverter`) and resamples the device IQ rate to
-//! the ATSC system rate (6.912 Msps) before decoding — identical to the
-//! `airspy-capture` tool. The Airspy covers VHF, so it can reach ch7 (177 MHz).
+//! BPS time tracking from an Airspy (R2/Mini): bootstrap-counter jitter, SDR
+//! ppm and host-clock offset vs broadcast TAI, with one CSV row per decoded
+//! frame.
 //!
 //! CSV columns: frame,p0_6912,dt_samp,dt_ns,tai_s,tai_ns,host_unix_ns,ppm,host_off_ms
 //!
-//! Live runs **streaming**: each iteration flushes the backlog buffered during
-//! the previous decode, captures a fresh contiguous `--window`, decodes it, and
-//! emits rows immediately, looping until `--seconds` (0 = forever / Ctrl-C). ppm
-//! and jitter are computed *within* each window (the inter-window decode gap
-//! breaks sample-counter continuity); host_off_ms is absolute per frame.
-//!
-//! Note: host_unix_ns is stamped at each window's capture start, so host_off_ms
-//! carries the SDR/USB buffering latency as a systematic offset.
+//! Live mode streams: each iteration drops the backlog buffered during the
+//! previous decode, captures a fresh `--window`, decodes it and emits rows,
+//! until `--seconds` (0 = forever). ppm and jitter are computed within a window
+//! because the sample counter is not continuous between windows. host_unix_ns
+//! is stamped at capture start, so host_off_ms includes SDR/USB latency.
 
 use std::collections::VecDeque;
 use std::error::Error;
@@ -82,10 +73,9 @@ fn gcd(a: u32, b: u32) -> u32 {
     }
 }
 
-/// Live Airspy source: a background streaming thread feeds real USB samples
-/// through a host real→complex converter and a rational resampler so the main
-/// loop can pull contiguous complex windows at the ATSC system rate, mirroring
-/// the `Pluto::capture` interface used by the sibling `time-track` tool.
+/// Live Airspy source. A background thread streams USB samples, which are
+/// converted to complex IQ and resampled so the caller can pull contiguous
+/// windows at the system rate.
 struct AirspySource {
     reader: AsyncReadHandle,
     ctrl: AsyncReadControlHandle,
@@ -94,22 +84,15 @@ struct AirspySource {
     /// Resampled samples produced past the last window's request (carried over,
     /// but discarded whenever we flush the backlog at the start of a window).
     leftover: VecDeque<Complex32>,
-    /// USB-chunk bytes that didn't fill a whole 4-real (8-byte) converter group,
-    /// prepended to the next chunk. USB bulk transfers complete on a short packet
-    /// so `recv()` chunk lengths aren't always a multiple of 8; the IqConverter's
-    /// Fs/4 rotation (groups of 4 reals) and even/odd I/Q assignment restart at
-    /// each call's buffer start with NO phase state, so a single mis-aligned
-    /// chunk would flip I/Q parity for the entire rest of the stream (acquisition
-    /// survives, but the OFDM/FEC decode then fails on every later window).
+    /// Bytes left over from the last chunk. The IqConverter keeps no phase state
+    /// between calls, so it must be fed whole 4-real (8-byte) groups; a misaligned
+    /// chunk would flip I/Q parity for the rest of the stream.
     carry: Vec<u8>,
     /// Wall-time one USB chunk represents at the live cadence; used to size the
     /// "caught up" latency test and to report how much backlog we drop.
     chunk_secs: Duration,
-    /// recv() wall-time below which a chunk was already buffered (an instant
-    /// channel pop, ~µs) vs. at/above which recv() had to *wait* for the device —
-    /// meaning the channel ran dry and we've caught up to live. The flush doesn't
-    /// feed() while draining, so a live recv blocks ~a full chunk_secs and this
-    /// threshold has wide margin.
+    /// A recv() faster than this returned buffered data; a slower one waited on
+    /// the device, meaning the backlog is drained.
     live_threshold: Duration,
 }
 
@@ -173,9 +156,7 @@ impl AirspySource {
     /// Convert one USB chunk of little-endian u16 reals to resampled complex IQ
     /// at the system rate, advancing the converter/resampler filter state.
     fn feed(&mut self, bytes: &[u8]) -> Vec<Complex32> {
-        // Only ever hand the converter whole 4-real (8-byte) groups so its Fs/4
-        // rotation and I/Q parity stay aligned across short/odd USB transfers;
-        // carry the 0..7-byte remainder to the next chunk (see `carry`).
+        // Feed whole 8-byte groups only and carry the remainder (see `carry`).
         self.carry.extend_from_slice(bytes);
         let aligned = self.carry.len() & !7;
         if aligned == 0 {
@@ -190,27 +171,11 @@ impl AirspySource {
         self.resampler.process(&iq)
     }
 
-    /// Drain (and DROP) the backlog the previous decode let pile up so the next
-    /// window is contiguous LIVE data. We deliberately discard stale data rather
-    /// than decode it: a window that splices pre- and post-drop samples is a
-    /// gappy patchwork the OFDM/FEC decode fails on wholesale, so falling behind
-    /// must cost dropped time, never decode ability. Returns the wall-time of
-    /// buffered data discarded.
+    /// Discard the backlog that built up during the last decode, so the next
+    /// window is contiguous live data. Returns the duration dropped.
     ///
-    /// "Caught up to live" = two consecutive chunks whose recv() blocked for
-    /// ~a chunk (the channel ran dry). We do NOT feed() the dropped chunks — only
-    /// recv() and discard — for two reasons: (1) resampling data we're about to
-    /// throw away is pure waste, and feed() being ~half the chunk cadence makes
-    /// draining a backlog take ~2× as many iterations (it produces fresh chunks
-    /// while we drain), so we'd discard far more live data than necessary; (2)
-    /// without feed() in the loop, a live recv() blocks the FULL chunk_secs, so
-    /// the buffered-vs-live test has wide margin. Skipping feed() leaves the
-    /// IqConverter/resampler unfed across the gap — only a ~tens-of-samples filter
-    /// transient at the window's very start, long before any bootstrap. I/Q
-    /// alignment is unaffected: capture()'s feed() always consumes whole 4-real
-    /// groups via `carry`, so dropping whole chunks never shifts the parity.
-    /// Requiring two slow recvs in a row keeps a lone scheduling hiccup from
-    /// ending the flush early. Bounded by FLUSH_CAP.
+    /// Chunks are not passed to feed(), which would slow the drain. Two slow
+    /// recv() calls in a row mean the queue is empty; FLUSH_CAP bounds the loop.
     fn flush_backlog(&mut self) -> Result<Duration, Box<dyn Error>> {
         self.leftover.clear();
         let mut discarded = 0usize;

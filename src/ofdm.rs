@@ -1,15 +1,14 @@
-//! ATSC 3.0 preamble OFDM demodulation (A/322 §7–8).
+// Copyright 2021-2023 Ron Economos (gr-atsc3); modified for this receiver.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! ATSC 3.0 preamble OFDM demodulation (A/322 §7-8).
 //!
-//! Turns time-domain preamble OFDM symbols into the equalized QPSK cells that
-//! feed the L1 decoders. Implements the real receiver DSP: cyclic-prefix
-//! removal, FFT, scattered/preamble-pilot channel estimation with interpolation,
-//! zero-forcing equalization, frequency de-interleaving, and data-cell
-//! extraction. A matching modulator (mirroring gr-atsc3 pilotgenerator /
-//! freqinterleaver / cyclicprefixer) lets the demod be validated by exact
-//! round-trip through a multipath + AWGN channel.
-//!
-//! Configured here for FFT-8K, GI 1/192 (the values plug straight in for other
-//! sizes via [`OfdmConfig`]).
+//! Turns time-domain preamble symbols into equalized cells for the L1 decoders:
+//! cyclic-prefix removal, FFT, pilot channel estimation with interpolation,
+//! maximum-ratio combining, frequency de-interleaving and data-cell extraction.
+//! Multiplying by conj(H) rather than dividing by H keeps faded carriers at low
+//! confidence, which suits soft-decision FEC. A matching modulator (following
+//! gr-atsc3) allows round-trip tests through a multipath + AWGN channel.
 
 use std::sync::Arc;
 
@@ -370,8 +369,7 @@ fn build_carrier_maps(
     }
     let mut is_tr = vec![false; active];
     if papr_tr {
-        // gr-atsc3: Dx 3/4/8 use the alt table; others use the primary table.
-        // Only 8K tables are ported (covers CH31 and other 8K preambles).
+        // Only the 8K tables are included.
         let tr: &[i32] = match max_carriers {
             6913 if preamble_dx == 3 || preamble_dx == 4 || preamble_dx == 8 => {
                 &TRPAPR_ALT_TABLE_8K
@@ -584,9 +582,9 @@ const CONTINUAL_PILOT_TABLE_32K: [i32; 192] = [
     27332, 27412,
 ];
 
-// TR-PAPR reserved tones on the max-carrier grid (gr-atsc3 pilotgenerator).
-// Used only on subsequent preamble symbols when L1B papr_reduction is TR/BOTH.
-// 8K fully ported (CH31 path). 16K/32K TR exclusion is a no-op until needed.
+// TR-PAPR reserved tones on the max-carrier grid (from gr-atsc3
+// pilotgenerator), used on subsequent preamble symbols when L1B papr_reduction
+// selects TR. Only 8K is included; exclusion is a no-op for 16K/32K.
 const TRPAPR_TABLE_8K: [i32; 72] = [
     250, 386, 407, 550, 591, 717, 763, 787, 797, 839, 950, 1090, 1105, 1199, 1738, 1867, 1903, 1997,
     2114, 2260, 2356, 2427, 2428, 2444, 2452, 2475, 2564, 2649, 2663, 2678, 2740, 2777, 2819, 2986,
