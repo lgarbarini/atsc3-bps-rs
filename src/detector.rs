@@ -124,7 +124,7 @@ impl Detector {
 
         // Per-sample coarse CFO from the CP-correlation phase: P[s] ≈ |·|·e^{jωd}
         // with ω = 2π·f_cfo/rate, so f_cfo = arg(P)·rate/(2π·d). Unambiguous to
-        // ±rate/(2d) ≈ ±1.5 kHz (LibreSDR sits ~+0.5 kHz); decode_frame refines.
+        // ±rate/(2d) ≈ ±1.5 kHz; decode_frame refines.
         let mut best_cfo = vec![0.0f32; x.len()];
         let k = BOOTSTRAP_RATE as f32 / (2.0 * PI * d as f32);
         for (s, &ph) in parg.iter().enumerate() {

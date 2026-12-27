@@ -22,8 +22,7 @@ preamble, FEC-decodes L1-Basic and L1-Detail, and prints the time.
 
 ## Quick start
 
-Building requires a stable Rust toolchain and the libiio development package
-(`libiio-dev` on Debian and Ubuntu). The sample captures are stored with
+Building requires a stable Rust toolchain. The sample captures are stored with
 [Git LFS](https://git-lfs.com).
 
 ```sh
@@ -47,11 +46,8 @@ The time is TAI. Subtract the current TAI−UTC offset (37 s) to get Unix time.
 
 ## Hardware
 
-| SDR | Tools | Notes |
-|---|---|---|
-| Airspy R2 / Mini | `airspy-capture`, `scan-airspy`, `time-track-airspy` | Covers VHF and UHF. Uses the pure-Rust `rs-spy` driver. |
-| PlutoSDR / LibreSDR | `pluto-capture`, `scan`, `time-track` | Over libiio. VHF needs firmware that unlocks the AD936x tuning range. |
-| bladeRF 1 with XB-300 | `capture` | Cannot reach VHF channels. Needs `--features bladerf` and libbladeRF. |
+Live reception uses an Airspy R2 or Mini, which covers VHF and UHF, through the
+pure-Rust `rs-spy` driver. Recorded captures can be decoded without an SDR.
 
 ## Tools
 
@@ -62,26 +58,21 @@ accept `--help`.
 |---|---|
 | `preamble` | Decode L1-Basic, L1-Detail and time from a capture |
 | `bootstrap` | Bootstrap detection and diagnostics (`decode`, `selftest`, `cfoscan`, `synthfile`) |
-| `scan`, `scan-airspy` | Find ATSC 3.0 stations across a channel range and decode their time |
-| `time-track`, `time-track-airspy` | Track broadcast time continuously and write CSV |
-| `airspy-capture`, `pluto-capture`, `capture` | Record IQ to a file |
+| `scan-airspy` | Find ATSC 3.0 stations across a channel range and decode their time |
+| `time-track-airspy` | Track broadcast time continuously and write CSV |
+| `airspy-capture` | Record IQ to a file |
 
 ```sh
 # Scan VHF-high and a few UHF channels with an Airspy
 cargo run --release --bin scan-airspy -- 7-13,30-36
 
-# Track channel 7 with a Pluto, writing CSV
-cargo run --release --bin time-track -- --channel 7 > clock.csv
+# Track channel 7, writing CSV
+cargo run --release --bin time-track-airspy -- --channel 7 > clock.csv
 
 # Record 2 seconds at 177 MHz, then decode it
 cargo run --release --bin airspy-capture -- ch7.sc16 2 177000000
 cargo run --release --bin preamble -- ch7.sc16
-
-# bladeRF capture
-cargo run --release --features bladerf --bin capture -- out.sc16 2 527000000
 ```
-
-The Pluto tools connect to `ip:192.168.2.1` unless `--uri` says otherwise.
 
 ### Capture format
 
@@ -121,7 +112,6 @@ The `bps` library crate is in `src/`:
 | `fec::ldpc`, `l1` | LDPC and the L1-Basic / L1-Detail codecs |
 | `decode` | The end-to-end pipeline |
 | `resample`, `channel` | Rational resampler and US channel frequencies |
-| `pluto`, `device` | Pluto and bladeRF drivers |
 
 ## Tests
 
@@ -141,8 +131,7 @@ The regression tests decode the two over-the-air captures in `captures/`.
   (system discovery and signaling) and
   [A/322](https://www.atsc.org/wp-content/uploads/2026/06/A322-2026-06-Physical-Layer-Protocol.pdf)
   (physical layer protocol).
-- [RustFFT](https://github.com/ejmahler/RustFFT), `rs-spy`, `industrial-io` and
-  `bladerf-sys`.
+- [RustFFT](https://github.com/ejmahler/RustFFT) and `rs-spy`.
 - Much of the DSP and FEC code was written with Anthropic's Claude, and tested
   against over-the-air captures.
 

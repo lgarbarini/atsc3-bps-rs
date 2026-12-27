@@ -10,31 +10,15 @@ description = "ATSC 3.0 Broadcast Positioning System (BPS) time receiver"
 name = "bps"
 path = "src/lib.rs"
 
-# bladerf-sys is used directly because the `bladerf` crate has no XB-300
-# expansion-board control, which is needed to enable its LNA.
-[features]
-bladerf = ["dep:bladerf-sys"]
-
 [dependencies]
-bladerf-sys = { version = "0.1.2", optional = true }
 clap = { version = "4", features = ["derive"] }
-industrial-io = "0.6.1"
 num-complex = "0.4"
 rs-spy = "0.4.1"
 rustfft = "6"
 
 [[bin]]
-name = "capture"
-path = "src/bin/capture.rs"
-required-features = ["bladerf"]
-
-[[bin]]
 name = "bootstrap"
 path = "src/bin/bootstrap.rs"
-
-[[bin]]
-name = "scan"
-path = "src/bin/scan.rs"
 
 [[bin]]
 name = "scan-airspy"
@@ -45,16 +29,8 @@ name = "airspy-capture"
 path = "src/bin/airspy-capture.rs"
 
 [[bin]]
-name = "pluto-capture"
-path = "src/bin/pluto-capture.rs"
-
-[[bin]]
 name = "preamble"
 path = "src/bin/preamble.rs"
-
-[[bin]]
-name = "time-track"
-path = "src/bin/time-track.rs"
 
 [[bin]]
 name = "time-track-airspy"
