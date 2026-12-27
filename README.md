@@ -1,9 +1,9 @@
-# bps-rx
+# atsc3-bps-rs
 
 An ATSC 3.0 Broadcast Positioning System (BPS) time receiver written in Rust.
 
 ATSC 3.0 (NextGen TV) stations can broadcast a TAI timestamp with nanosecond
-resolution in every frame's Layer 1 signaling. `bps-rx` recovers it from live SDR
+resolution in every frame's Layer 1 signaling. `atsc3-bps-rs` recovers it from live SDR
 samples or a recorded capture: it finds the A/321 bootstrap, demodulates the
 preamble, FEC-decodes L1-Basic and L1-Detail, and prints the time.
 

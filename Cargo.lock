@@ -62,6 +62,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "atsc3-bps-rs"
+version = "0.1.0"
+dependencies = [
+ "bladerf-sys",
+ "clap",
+ "industrial-io",
+ "num-complex",
+ "rs-spy",
+ "rustfft",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -100,18 +112,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "17e4f9ae2ff9aece61c083d6859511cff81ee7f81bf5de7fc4e73a773eb194ef"
 dependencies = [
  "bindgen",
-]
-
-[[package]]
-name = "bps-rx"
-version = "0.1.0"
-dependencies = [
- "bladerf-sys",
- "clap",
- "industrial-io",
- "num-complex",
- "rs-spy",
- "rustfft",
 ]
 
 [[package]]
