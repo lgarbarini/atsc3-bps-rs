@@ -3,6 +3,7 @@ name = "bps-rx"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
+repository = "https://github.com/lgarbarini/atsc3-bps-rs"
 description = "ATSC 3.0 Broadcast Positioning System (BPS) time receiver"
 
 [lib]

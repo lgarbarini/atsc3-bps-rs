@@ -27,6 +27,8 @@ Building requires a stable Rust toolchain and the libiio development package
 [Git LFS](https://git-lfs.com).
 
 ```sh
+git clone https://github.com/lgarbarini/atsc3-bps-rs
+cd atsc3-bps-rs
 git lfs pull
 cargo build --release
 ./target/release/preamble captures/ch14_airspy.sc16
